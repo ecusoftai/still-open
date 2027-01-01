@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Arabic terminal test</title>
+<style>
+  body { margin: 0; padding: 12px; background: #1e1e1e; color: #ddd; font-family: sans-serif; }
+  #label { font: 14px sans-serif; margin-bottom: 6px; color: #9cdcfe; }
+  #term { width: 980px; }
+  #ref { margin-top: 14px; font-family: var(--ref-font); white-space: pre; color: #ccc; background:#252526; padding: 4px 0; }
+  #ref div { height: var(--ref-lh); line-height: var(--ref-lh); }
+  #ref .seg { unicode-bidi: isolate; }
+</style>
+</head>
+<body>
+<div id="label"></div>
+<div id="term"></div>
+<div id="ref"></div>
+<script type="module">
+const params = new URLSearchParams(location.search);
+const lib = params.get('lib') || 'after';
+const renderer = params.get('renderer') || 'dom';
+const fontFamily = params.get('font') || 'DejaVu Sans Mono, monospace';
+const fontSize = Number(params.get('size') || 18);
+const showRef = params.get('ref') === '1';
+const css = document.createElement('link');
+css.rel = 'stylesheet'; css.href = `./${lib}/xterm.css`;
+document.head.appendChild(css);
+document.getElementById('label').textContent = `xterm.js ${lib === 'before' ? 'BEFORE (original)' : 'AFTER (patched)'} — renderer: ${renderer}`;
+
+const E = '\x1b[';
+function pad(s, n) { return s + ' '.repeat(Math.max(0, n - [...s].length)); }
+const rows = [['الاسم', 'السن', 'المدينة'], ['أحمد', '30', 'القاهرة'], ['Sara', '25', 'دبي'], ['محمد علي', '41', 'الإسكندرية']];
+const w = [12, 6, 12];
+const hl = (l, m, r) => l + w.map(n => '─'.repeat(n + 2)).join(m) + r;
+const tableLines = [hl('┌', '┬', '┐')];
+rows.forEach((r, i) => {
+  tableLines.push('│ ' + r.map((c, j) => pad(c, w[j])).join(' │ ') + ' │');
+  if (i === 0) tableLines.push(hl('├', '┼', '┤'));
+});
+tableLines.push(hl('└', '┴', '┘'));
+
+// [label, raw string written to terminal]
+const LINES = [
+  ['plain', 'مرحبا بالعالم'],
+  ['sentence', 'السلام عليكم ورحمة الله وبركاته'],
+  ['numbers', 'عندي 3 تفاحات و25 برتقالة'],
+  ['english', 'أنا بستخدم VS Code كل يوم'],
+  ['color-word', `الكلمة ${E}31mالحمراء${E}0m في وسط الجملة`],
+  ['color-mid', `اسم نصه ملون: مح${E}32mمد${E}0m وخلاص`],
+  ['ltr-base', 'Hello مرحبا يا world 2026'],
+  ['price', 'السعر: 1,250.50 جنيه (خصم 15%)'],
+  ['lam-alef', 'لا إله إلا الله'],
+  ['punct', 'هل أنت بخير؟ (نعم!) شكرا.'],
+  ['harakat', 'مُحَمَّدٌ رَسُولُ اللَّهِ'],
+  ['persian', 'سلام دنیا، چطوری؟ گل پژمرده'],
+  ['hebrew', 'שלום עולם 123'],
+  ['indic', 'العدد ١٢٣ والرقم ٤٥٦'],
+  ['emoji', 'مرحبا 😀 你好 يا صديقي'],
+  ['git', 'a1b2c3d إصلاح مشكلة العربي في الطرفية #701'],
+  ['ls', '-rw-r--r-- 1 ahmed ahmed  1204 ملف_عربي.txt'],
+  ['columns', 'الاسم        العمر     City'],
+  ...tableLines.map((t, i) => ['table' + i, t]),
+  ['prompt', 'ahmed@pc:~$ echo "مرحبا بيك"'],
+  ['alef-lam', 'الاسم الأحمر الإسلام بالأحمر إلا لاعب'],
+  ['lam-mid', 'سلام وإصلاح يا أحمد، فلاح وصلاة'],
+];
+window.LINES = LINES;
+
+const { Terminal } = await import(`./${lib}/xterm.mjs`);
+const term = new Terminal({ cols: 64, rows: LINES.length + 1, fontFamily, fontSize, allowProposedApi: true, theme: { background: '#1e1e1e' } });
+term.open(document.getElementById('term'));
+if (renderer === 'webgl') {
+  const { WebglAddon } = await import(`./${lib}/addon-webgl.mjs`);
+  term.loadAddon(new WebglAddon());
+}
+window.term = term;
+await new Promise(r => term.write(LINES.map(l => l[1]).join('\r\n'), r));
+await document.fonts.ready;
+await new Promise(r => setTimeout(r, 300));
+
+// Browser reference: same text, each layout segment isolated (bidi auto), same font.
+const ref = document.getElementById('ref');
+const core = term._core;
+const cellW = core._renderService.dimensions.css.cell.width;
+const cellH = core._renderService.dimensions.css.cell.height;
+ref.style.setProperty('--ref-font', `${fontSize}px ${fontFamily}`);
+ref.style.setProperty('--ref-lh', cellH + 'px');
+ref.style.font = `${fontSize}px ${fontFamily}`;
+const SEP = /([\u2500-\u259f|]| {2,})/;
+for (const [, raw] of LINES) {
+  const text = raw.replace(/\x1b\[[0-9;]*m/g, '');
+  const div = document.createElement('div');
+  // Same paragraph rule as the terminal: runs of 2+ spaces keep columns apart but share the
+  // direction of the row; a box-drawn table cell is its own paragraph. Direction = first strong letter.
+  for (const cell of text.split(/([\u2500-\u259f|])/)) {
+    if (!cell) continue;
+    const first = cell.match(/\p{L}/u);
+    const cellDir = first && /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/.test(first[0]) ? 'rtl' : 'ltr';
+    for (const part of cell.split(SEP)) {
+      if (!part) continue;
+      const s = document.createElement('span');
+      if (SEP.test(part) && part.match(SEP)[0] === part) { s.textContent = part; }
+      else { s.className = 'seg'; s.dir = cellDir; s.textContent = part; }
+      div.appendChild(s);
+    }
+  }
+  ref.appendChild(div);
+}
+if (!showRef) ref.style.display = 'none';
+window.cellW = cellW; window.cellH = cellH;
+window.READY = true;
+</script>
+</body>
+</html>

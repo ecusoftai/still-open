@@ -1,0 +1,1726 @@
+diff --git a/addons/addon-webgl/src/TextureAtlas.ts b/addons/addon-webgl/src/TextureAtlas.ts
+index bad0be5..2d04e4e 100644
+--- a/addons/addon-webgl/src/TextureAtlas.ts
++++ b/addons/addon-webgl/src/TextureAtlas.ts
+@@ -16,6 +16,7 @@ import { AttributeData } from 'common/buffer/AttributeData';
+ import { Attributes, DEFAULT_COLOR, DEFAULT_EXT, UnderlineStyle } from 'common/buffer/Constants';
+ import { ILogService, IUnicodeService } from 'common/services/Services';
+ import { Emitter } from 'common/Event';
++import { isShapedText, parseShapedText, placeInk } from 'browser/renderer/shared/bidi/BidiRowLayout';
+ 
+ /**
+  * A shared object which is used to draw nothing for a particular cell.
+@@ -470,6 +471,8 @@ export class TextureAtlas implements ITextureAtlas {
+ 
+   private _drawToCache(codeOrChars: number | string, bg: number, fg: number, ext: number, restrictToCellHeight: boolean, domContainer: HTMLElement | undefined): IRasterizedGlyph {
+     const chars = typeof codeOrChars === 'number' ? String.fromCharCode(codeOrChars) : codeOrChars;
++    // Shaped Arabic letter of a right-to-left row (see BidiRowLayout)
++    const shaped = typeof codeOrChars === 'string' && isShapedText(codeOrChars) ? parseShapedText(codeOrChars) : undefined;
+ 
+     // Uncomment for debugging
+     // console.log(`draw to cache "${chars}"`, bg, fg, ext);
+@@ -567,6 +570,9 @@ export class TextureAtlas implements ITextureAtlas {
+     } else {
+       chWidth = this._unicodeService.getStringCellWidth(codeOrChars);
+     }
++    if (shaped) {
++      chWidth = shaped.span;
++    }
+ 
+     // Draw underline
+     if (underline) {
+@@ -701,7 +707,7 @@ export class TextureAtlas implements ITextureAtlas {
+       if (!customGlyph && this._config.fontSize >= 12) {
+         // This only works when transparency is disabled because it's not clear how to clear stroked
+         // text
+-        if (!this._config.allowTransparency && chars !== ' ') {
++        if (!this._config.allowTransparency && chars !== ' ' && !shaped) {
+           // Measure the text, only draw the stroke if there is a descent beyond an alphabetic text
+           // baseline
+           this._tmpCtx.save();
+@@ -739,7 +745,38 @@ export class TextureAtlas implements ITextureAtlas {
+     }
+ 
+     // Draw the character
+-    if (!customGlyph) {
++    if (shaped) {
++      if (shaped.draw) {
++        // Draw the contextual form inside the cell box: the join strokes (ZWJ / tatweel) reach the
++        // cell edges and are clipped, a too wide form is condensed horizontally.
++        const boxW = this._config.deviceCellWidth * shaped.span;
++        const ctx = this._tmpCtx;
++        ctx.save();
++        const clipRegion = new Path2D();
++        clipRegion.rect(padding, 0, boxW, this._tmpCanvas.height);
++        ctx.clip(clipRegion);
++        ctx.direction = 'rtl';
++        if (shaped.ink) {
++          // Placed by the measured ink of the glyph (same math as the DOM renderer).
++          ctx.textAlign = 'left';
++          const m = ctx.measureText(shaped.draw);
++          const pl = placeInk(shaped, this._config.deviceCellWidth, -m.actualBoundingBoxLeft, m.actualBoundingBoxRight);
++          ctx.translate(padding + pl.x, 0);
++          ctx.scale(pl.scale, 1);
++          ctx.fillText(shaped.draw, 0, padding + this._config.deviceCharHeight);
++        } else {
++          const mw = ctx.measureText(shaped.measure).width;
++          const k = mw > boxW ? boxW / mw : 1;
++          // 1px inset on the left (as in the DOM renderer): a left aligned lam-alef must not touch the
++          // following non-joining letter.
++          ctx.translate(shaped.align === 'right' ? padding + boxW : shaped.align === 'left' ? padding + 1 : padding + boxW / 2, 0);
++          ctx.scale(k, 1);
++          ctx.textAlign = shaped.align;
++          ctx.fillText(shaped.draw, 0, padding + this._config.deviceCharHeight);
++        }
++        ctx.restore();
++      }
++    } else if (!customGlyph) {
+       this._tmpCtx.fillText(chars, padding, padding + this._config.deviceCharHeight);
+     }
+ 
+diff --git a/addons/addon-webgl/src/WebglRenderer.ts b/addons/addon-webgl/src/WebglRenderer.ts
+index 3c20914..c7e9efe 100644
+--- a/addons/addon-webgl/src/WebglRenderer.ts
++++ b/addons/addon-webgl/src/WebglRenderer.ts
+@@ -27,6 +27,7 @@ import { Emitter, EventUtils } from 'common/Event';
+ import { addDisposableListener } from 'browser/Dom';
+ import { combinedDisposable, Disposable, MutableDisposable, toDisposable } from 'common/Lifecycle';
+ import { createRenderDimensions } from 'browser/renderer/shared/RendererUtils';
++import { getBidiRowLayout } from 'browser/renderer/shared/bidi/BidiRowLayout';
+ 
+ const enum Constants {
+   MERGE_RETRY_LIMIT = 32
+@@ -484,9 +485,20 @@ export class WebglRenderer extends Disposable implements IRenderer {
+       isCursorRow = cursorY === row;
+       skipJoinedCheckUntilX = 0;
+       joinedRanges = this._characterJoinerService.getJoinedCharacters(row);
++      // Rows containing right-to-left text are drawn in visual order: x is the visual column,
++      // lx the logical (buffer) column displayed there.
++      // The visible cursor takes part in the layout so it stands where the next typed character
++      // appears; blink state is ignored so blinking never moves text.
++      const bidiCursorX = isCursorRow && this._coreService.isCursorInitialized && !this._coreService.isCursorHidden ? this._terminal.buffer.active.cursorX : -1;
++      const bidi = this._terminal.options.rtlRendering === false ? undefined : getBidiRowLayout(line, Math.min(terminal.cols, line.length), bidiCursorX);
++      if (bidi) {
++        joinedRanges = [];
++      }
++      let lx: number;
+       for (x = 0; x < terminal.cols; x++) {
+         lastBg = this._cellColorResolver.result.bg;
+-        line.loadCell(x, cell);
++        lx = bidi && x < bidi.v2l.length ? bidi.v2l[x] : x;
++        line.loadCell(lx, cell);
+ 
+         if (x === 0) {
+           lastBg = this._cellColorResolver.result.bg;
+@@ -535,6 +547,16 @@ export class WebglRenderer extends Disposable implements IRenderer {
+ 
+         chars = cell.getChars();
+         code = cell.getCode();
++        if (bidi && bidi.text[x]) {
++          chars = bidi.text[x]!;
++          if (chars.charCodeAt(0) === 0xFDD3) {
++            // second cell of a lam-alef ligature, drawn by the neighbouring cell
++            chars = ' ';
++            code = 0x20;
++          } else if (chars.length === 1) {
++            code = chars.charCodeAt(0);
++          }
++        }
+         i = ((y * terminal.cols) + x) * RenderModelConstants.INDICIES_PER_CELL;
+ 
+         if (!rowHasBlinkingCells && cell.isBlink()) {
+@@ -542,13 +564,13 @@ export class WebglRenderer extends Disposable implements IRenderer {
+         }
+ 
+         // Load colors/resolve overrides into work colors
+-        this._cellColorResolver.resolve(cell, x, row, this.dimensions.device.cell.width, this.dimensions.device.cell.height);
++        this._cellColorResolver.resolve(cell, lx, row, this.dimensions.device.cell.width, this.dimensions.device.cell.height);
+ 
+         // Override colors for cursor cell
+         if (isCursorVisible && row === cursorY) {
+-          if (x === cursorX) {
++          if (lx === cursorX) {
+             this._model.cursor = {
+-              x: cursorX,
++              x,
+               y: viewportRelativeCursorY,
+               width: cell.getWidth(),
+               style: this._coreBrowserService.isFocused ? cursorStyle : terminal.options.cursorInactiveStyle,
+@@ -557,7 +579,7 @@ export class WebglRenderer extends Disposable implements IRenderer {
+             };
+             lastCursorX = cursorX + cell.getWidth() - 1;
+           }
+-          if (x >= cursorX && x <= lastCursorX &&
++          if (lx >= cursorX && lx <= lastCursorX &&
+               ((this._coreBrowserService.isFocused &&
+               cursorStyle === 'block') ||
+               (this._coreBrowserService.isFocused === false &&
+@@ -579,7 +601,8 @@ export class WebglRenderer extends Disposable implements IRenderer {
+         }
+ 
+         // Nothing has changed, no updates needed
+-        if (this._model.cells[i] === code &&
++        if (!bidi &&
++            this._model.cells[i] === code &&
+             this._model.cells[i + RenderModelConstants.BG_OFFSET] === this._cellColorResolver.result.bg &&
+             this._model.cells[i + RenderModelConstants.FG_OFFSET] === this._cellColorResolver.result.fg &&
+             this._model.cells[i + RenderModelConstants.EXT_OFFSET] === this._cellColorResolver.result.ext) {
+diff --git a/src/browser/renderer/dom/DomRenderer.ts b/src/browser/renderer/dom/DomRenderer.ts
+index 70e9c3a..06d95ea 100644
+--- a/src/browser/renderer/dom/DomRenderer.ts
++++ b/src/browser/renderer/dom/DomRenderer.ts
+@@ -5,6 +5,7 @@
+ 
+ import { DomRendererRowFactory, RowCss } from './DomRendererRowFactory';
+ import { WidthCache } from './WidthCache';
++import { getBidiRowLayout, IBidiRowLayout } from '../shared/bidi/BidiRowLayout';
+ import { INVERTED_DEFAULT_COLOR, RendererConstants } from '../shared/Constants';
+ import { createRenderDimensions } from '../shared/RendererUtils';
+ import { createSelectionRenderModel } from '../shared/SelectionRenderModel';
+@@ -425,15 +426,15 @@ export class DomRenderer extends Disposable implements IRenderer {
+         // Draw first row
+         const startCol = viewportStartRow === viewportCappedStartRow ? start[0] : 0;
+         const endCol = viewportCappedStartRow === viewportEndRow ? end[0] : this._bufferService.cols;
+-        documentFragment.appendChild(this._createSelectionElement(viewportCappedStartRow, startCol, endCol));
+-        // Draw middle rows
++        this._createRowSelectionElements(documentFragment, viewportCappedStartRow, startCol, endCol);
++        // Draw middle rows (rows with right-to-left text are fully selected so need no mapping)
+         const middleRowsCount = viewportCappedEndRow - viewportCappedStartRow - 1;
+         documentFragment.appendChild(this._createSelectionElement(viewportCappedStartRow + 1, 0, this._bufferService.cols, middleRowsCount));
+         // Draw final row
+         if (viewportCappedStartRow !== viewportCappedEndRow) {
+           // Only draw viewportEndRow if it's not the same as viewporttartRow
+           const finalEndCol = viewportEndRow === viewportCappedEndRow ? end[0] : this._bufferService.cols;
+-          documentFragment.appendChild(this._createSelectionElement(viewportCappedEndRow, 0, finalEndCol));
++          this._createRowSelectionElements(documentFragment, viewportCappedEndRow, 0, finalEndCol);
+         }
+       }
+       this._selectionContainer.appendChild(documentFragment);
+@@ -471,6 +472,43 @@ export class DomRenderer extends Disposable implements IRenderer {
+    * @param colStart The start column.
+    * @param colEnd The end columns.
+    */
++  /**
++   * Creates the selection elements for one viewport row, mapping the logical column range to
++   * visual columns when the row is displayed with right-to-left reordering.
++   */
++  private _createRowSelectionElements(fragment: DocumentFragment, row: number, colStart: number, colEnd: number): void {
++    const layout = this._getBidiLayout(row);
++    if (!layout) {
++      fragment.appendChild(this._createSelectionElement(row, colStart, colEnd));
++      return;
++    }
++    const cols = this._bufferService.cols;
++    let runStart = -1;
++    for (let vx = 0; vx <= cols; vx++) {
++      const l = vx < layout.v2l.length ? layout.v2l[vx] : vx;
++      const sel = vx < cols && l >= colStart && l < colEnd;
++      if (sel && runStart === -1) {
++        runStart = vx;
++      } else if (!sel && runStart !== -1) {
++        fragment.appendChild(this._createSelectionElement(row, runStart, vx));
++        runStart = -1;
++      }
++    }
++  }
++
++  private _getBidiLayout(viewportRow: number): IBidiRowLayout | undefined {
++    if (this._optionsService.rawOptions.rtlRendering === false) {
++      return undefined;
++    }
++    const buffer = this._bufferService.buffer;
++    const line = buffer.lines.get(viewportRow + buffer.ydisp);
++    if (!line) {
++      return undefined;
++    }
++    const isCursorLine = viewportRow + buffer.ydisp === buffer.ybase + buffer.y && this._coreService.isCursorInitialized && !this._coreService.isCursorHidden;
++    return getBidiRowLayout(line, Math.min(this._bufferService.cols, line.length), isCursorLine ? buffer.x : -1);
++  }
++
+   private _createSelectionElement(row: number, colStart: number, colEnd: number, rowCount: number = 1): HTMLElement {
+     const element = this._document.createElement('div');
+     const left = colStart * this.dimensions.css.cell.width;
+diff --git a/src/browser/renderer/dom/DomRendererRowFactory.ts b/src/browser/renderer/dom/DomRendererRowFactory.ts
+index 6ae089a..005eb58 100644
+--- a/src/browser/renderer/dom/DomRendererRowFactory.ts
++++ b/src/browser/renderer/dom/DomRendererRowFactory.ts
+@@ -16,6 +16,7 @@ import { treatGlyphAsBackgroundColor } from '../shared/RendererUtils';
+ import { AttributeData } from '../../../common/buffer/AttributeData';
+ import { WidthCache } from './WidthCache';
+ import { IColorContrastCache } from '../../Types';
++import { getBidiRowLayout, parseShapedText, placeInk, IShapedCell } from '../shared/bidi/BidiRowLayout';
+ 
+ 
+ export const enum RowCss {
+@@ -44,6 +45,10 @@ export class DomRendererRowFactory {
+ 
+   public defaultSpacing = 0;
+ 
++  private _measureCtx: CanvasRenderingContext2D | null | undefined;
++  private _measureFont = '';
++  private _measureCache = new Map<string, number>();
++
+   constructor(
+     private readonly _document: Document,
+     @ICharacterJoinerService private readonly _characterJoinerService: ICharacterJoinerService,
+@@ -80,7 +85,11 @@ export class DomRendererRowFactory {
+     if (rowInfo) {
+       rowInfo.hasBlinkingCells = false;
+     }
+-    const joinedRanges = this._characterJoinerService.getJoinedCharacters(row);
++    // The cursor cell takes part in the layout (while it is visible) so it stands where the next
++    // typed character appears. Blinking must not change the layout, so blink state is ignored.
++    const bidiCursorX = isCursorRow && this._coreService.isCursorInitialized && !this._coreService.isCursorHidden ? cursorX : -1;
++    const bidi = this._optionsService.rawOptions.rtlRendering === false ? undefined : getBidiRowLayout(lineData, lineData.length, bidiCursorX);
++    const joinedRanges = bidi ? [] : this._characterJoinerService.getJoinedCharacters(row);
+     const colors = this._themeService.colors;
+ 
+     let lineLength = lineData.getNoBgTrimmedLength();
+@@ -104,7 +113,13 @@ export class DomRendererRowFactory {
+ 
+     const hasHover = linkStart !== -1 && linkEnd !== -1;
+ 
+-    for (let x = 0; x < lineLength; x++) {
++    if (bidi) {
++      lineLength = Math.max(lineLength, Math.min(lineData.length, lineData.getTrimmedLength()));
++    }
++    for (let vx = 0; vx < lineLength; vx++) {
++      // x is the logical (buffer) column, vx the visual column it is displayed at
++      const x = bidi ? bidi.v2l[vx] : vx;
++      const shaped: IShapedCell | undefined = bidi && bidi.text[vx] ? parseShapedText(bidi.text[vx]!) : undefined;
+       lineData.loadCell(x, this._workCell);
+       let width = this._workCell.getWidth();
+ 
+@@ -175,6 +190,9 @@ export class DomRendererRowFactory {
+ 
+       // get chars to render for this cell
+       let chars = cell.getChars() || WHITESPACE_CELL_CHAR;
++      if (bidi && bidi.text[vx] && !shaped) {
++        chars = bidi.text[vx]!;
++      }
+       if (chars === ' ' && (cell.isUnderline() || cell.isOverline())) {
+         chars = '\xa0';
+       }
+@@ -212,6 +230,7 @@ export class DomRendererRowFactory {
+           && !isJoined
+           && !isDecorated
+           && isValidJoinRange
++          && !bidi
+         ) {
+           // no span alterations, thus only account chars skipping all code below
+           if (cell.isInvisible()) {
+@@ -302,7 +321,7 @@ export class DomRendererRowFactory {
+       if (cell.isInvisible()) {
+         text = WHITESPACE_CELL_CHAR;
+       } else {
+-        text = cell.getChars() || WHITESPACE_CELL_CHAR;
++        text = chars === '\xa0' ? ' ' : chars;
+       }
+ 
+       if (cell.isUnderline()) {
+@@ -474,13 +493,92 @@ export class DomRendererRowFactory {
+       } else {
+         charElement.textContent = text;
+       }
+-      // apply letter-spacing rule
+-      if (spacing !== this.defaultSpacing) {
++      if (bidi) {
++        // Every cell of a bidi row is an isolated fixed width box so the browser cannot reorder
++        // or move it; the order was already resolved by the Unicode Bidirectional Algorithm.
++        const w = width * cellWidth;
++        charElement.style.display = 'inline-block';
++        charElement.style.width = `${w}px`;
++        charElement.style.unicodeBidi = 'bidi-override';
++        charElement.style.direction = 'ltr';
++        charElement.style.whiteSpace = 'pre';
++        charElement.style.verticalAlign = 'top';
++        if (shaped) {
++          cellAmount = 0;
++          charElement.textContent = '';
++          charElement.style.clipPath = 'inset(-50% 0px)';
++          charElement.style.textAlign = shaped.align;
++          if (shaped.draw && !cell.isInvisible()) {
++            const inner = this._document.createElement('span');
++            inner.style.display = 'inline-block';
++            inner.style.direction = 'rtl';
++            inner.style.unicodeBidi = 'isolate';
++            inner.style.whiteSpace = 'pre';
++            // The row's tiny letter-spacing (cell width correction) makes Chrome drop ligatures, which
++            // broke lam-alef with hamza (لأ / لإ) into two glyphs. The shaped text is placed by itself.
++            inner.style.letterSpacing = '0px';
++            inner.textContent = shaped.draw;
++            const boxW = w * shaped.span;
++            const k = shaped.ink ? 1 : Math.min(1, boxW / Math.max(1, this._measure(shaped.measure, !!cell.isBold(), !!cell.isItalic())));
++            if (shaped.ink) {
++              // Placed by the measured ink of the glyph (same math as the WebGL renderer).
++              const inkBox = this._measureInk(shaped.draw, !!cell.isBold(), !!cell.isItalic());
++              const pl = placeInk(shaped, w, inkBox[0], inkBox[1]);
++              charElement.style.textAlign = 'left';
++              inner.style.marginLeft = `${pl.x.toFixed(2)}px`;
++              inner.style.marginRight = '-9999px';
++              if (Math.abs(pl.scale - 1) > 0.001) {
++                inner.style.transform = `scaleX(${pl.scale.toFixed(4)})`;
++                inner.style.transformOrigin = '0 0';
++              }
++            } else if (k < 0.999) {
++              inner.style.transform = `scaleX(${k.toFixed(4)})`;
++              inner.style.transformOrigin = shaped.align;
++            }
++            // The drawn text (letter + tatweel tail) is wider than the cell. An overflowing inline
++            // box is aligned to the start (left) by CSS whatever text-align says, which showed the
++            // tail and clipped the letter away. Huge negative margins on the side that overflows
++            // keep the box "fitting", so text-align positions the letter at the requested edge and
++            // only the tail is clipped.
++            if (shaped.ink) {
++              // positioned above
++            } else if (shaped.align === 'right') {
++              inner.style.marginLeft = '-9999px';
++            } else if (shaped.align === 'left') {
++              // 1px inset: a left-aligned lam-alef would otherwise sit exactly on the cell edge and
++              // touch the following (non-joining) letter, which reads as a false join.
++              inner.style.marginLeft = '1px';
++              inner.style.marginRight = '-9999px';
++            } else {
++              inner.style.marginLeft = '-5000px';
++              inner.style.marginRight = '-5000px';
++            }
++            if (shaped.span > 1) {
++              // ligature covering the cell to the right as well
++              charElement.style.width = `${boxW}px`;
++              charElement.style.marginRight = `${-w * (shaped.span - 1)}px`;
++              charElement.style.position = 'relative';
++              charElement.style.zIndex = '1';
++            }
++            charElement.appendChild(inner);
++          }
++        } else {
++          if (cellAmount) {
++            cellAmount = 0;
++            charElement.textContent = text;
++          }
++          charElement.style.letterSpacing = '0px';
++          charElement.style.overflow = 'visible';
++        }
++      } else if (spacing !== this.defaultSpacing) {
++        // apply letter-spacing rule
+         charElement.style.letterSpacing = `${spacing}px`;
+       }
+ 
+       elements.push(charElement);
+-      x = lastCharX;
++      if (!bidi) {
++        vx = lastCharX;
++      }
+     }
+ 
+     // postfix text of last merged span
+@@ -491,6 +589,53 @@ export class DomRendererRowFactory {
+     return elements;
+   }
+ 
++  private _measure(text: string, bold: boolean, italic: boolean): number {
++    const o = this._optionsService.rawOptions;
++    const font = `${italic ? 'italic ' : ''}${bold ? o.fontWeightBold : o.fontWeight} ${o.fontSize}px ${o.fontFamily}`;
++    if (this._measureCtx === undefined) {
++      this._measureCtx = this._document.createElement('canvas').getContext('2d');
++    }
++    if (!this._measureCtx) {
++      return 0;
++    }
++    if (font !== this._measureFont) {
++      this._measureFont = font;
++      this._measureCache.clear();
++      this._measureCtx.font = font;
++      (this._measureCtx as any).direction = 'rtl';
++    }
++    let w = this._measureCache.get(text);
++    if (w === undefined) {
++      w = this._measureCtx.measureText(text).width;
++      this._measureCache.set(text, w);
++    }
++    return w;
++  }
++
++  private _inkCache = new Map<string, [number, number]>();
++  private _inkFont = '';
++
++  /** Ink extent [left, right] of text relative to the left edge of its advance (rtl, textAlign left). */
++  private _measureInk(text: string, bold: boolean, italic: boolean): [number, number] {
++    this._measure('', bold, italic); // sets up the context and its font
++    const ctx = this._measureCtx;
++    if (!ctx) {
++      return [0, 0];
++    }
++    if (this._inkFont !== this._measureFont) {
++      this._inkFont = this._measureFont;
++      this._inkCache.clear();
++    }
++    let r = this._inkCache.get(text);
++    if (!r) {
++      ctx.textAlign = 'left';
++      const m = ctx.measureText(text);
++      r = [-m.actualBoundingBoxLeft, m.actualBoundingBoxRight];
++      this._inkCache.set(text, r);
++    }
++    return r;
++  }
++
+   private _applyMinimumContrast(element: HTMLElement, bg: IColor, fg: IColor, cell: ICellData, bgOverride: IColor | undefined, fgOverride: IColor | undefined): boolean {
+     if (this._optionsService.rawOptions.minimumContrastRatio === 1 || treatGlyphAsBackgroundColor(cell.getCode())) {
+       return false;
+diff --git a/src/browser/renderer/shared/bidi/BidiData.ts b/src/browser/renderer/shared/bidi/BidiData.ts
+new file mode 100644
+index 0000000..d54ab67
+--- /dev/null
++++ b/src/browser/renderer/shared/bidi/BidiData.ts
+@@ -0,0 +1,17 @@
++/**
++ * Copyright (c) 2026 The xterm.js authors. All rights reserved.
++ * @license MIT
++ *
++ * GENERATED by gen_bidi_data.py from the Unicode Character Database (Unicode 18.0.0).
++ * Do not edit by hand.
++ */
++
++/* eslint-disable */
++// Bidi_Class runs: "start:class" (hex start, class index), comma separated.
++export const BIDI_CLASS_RUNS = '0:9,9:11,a:10,b:11,c:12,d:10,e:9,1c:10,1f:11,20:12,21:13,23:5,26:13,2b:4,2c:7,2d:4,2e:7,30:3,3a:7,3b:13,41:0,5b:13,61:0,7b:13,7f:9,85:10,86:9,a0:7,a1:13,a2:5,a6:13,aa:0,ab:13,ad:9,ae:13,b0:5,b2:3,b4:13,b5:0,b6:13,b9:3,ba:0,bb:13,c0:0,d7:13,d8:0,f7:13,f8:0,2b9:13,2bb:0,2c2:13,2d0:0,2d2:13,2e0:0,2e5:13,2ee:0,2ef:13,300:8,370:0,374:13,376:0,37e:13,37f:0,384:13,386:0,387:13,388:0,3f6:13,3f7:0,483:8,48a:0,58a:13,58b:0,58d:13,58f:5,590:1,591:8,5be:1,5bf:8,5c0:1,5c1:8,5c3:1,5c4:8,5c6:1,5c7:8,5ca:1,600:6,606:13,608:2,609:5,60b:2,60c:7,60d:2,60e:13,610:8,61b:2,64b:8,660:6,66a:5,66b:6,66d:2,670:8,671:2,6d6:8,6dd:6,6de:13,6df:8,6e5:2,6e7:8,6e9:13,6ea:8,6ee:2,6f0:3,6fa:2,711:8,712:2,730:8,74b:2,7a6:8,7b1:2,7c0:1,7eb:8,7f4:1,7f6:13,7fa:1,7fd:8,7fe:1,816:8,81a:1,81b:8,824:1,825:8,828:1,829:8,82e:1,859:8,85c:1,860:2,890:6,892:2,897:8,8a0:2,8ca:8,8e2:6,8e3:8,903:0,93a:8,93b:0,93c:8,93d:0,941:8,949:0,94d:8,94e:0,951:8,958:0,962:8,964:0,981:8,982:0,9bc:8,9bd:0,9c1:8,9c5:0,9cd:8,9ce:0,9e2:8,9e4:0,9f2:5,9f4:0,9fb:5,9fc:0,9fe:8,9ff:0,a01:8,a03:0,a3c:8,a3d:0,a41:8,a43:0,a47:8,a49:0,a4b:8,a4e:0,a51:8,a52:0,a70:8,a72:0,a75:8,a76:0,a81:8,a83:0,abc:8,abd:0,ac1:8,ac6:0,ac7:8,ac9:0,acd:8,ace:0,ae2:8,ae4:0,af1:5,af2:0,afa:8,b00:0,b01:8,b02:0,b3c:8,b3d:0,b3f:8,b40:0,b41:8,b45:0,b4d:8,b4e:0,b53:8,b57:0,b62:8,b64:0,b82:8,b83:0,bc0:8,bc1:0,bcd:8,bce:0,bf3:13,bf9:5,bfa:13,bfb:0,c00:8,c01:0,c04:8,c05:0,c3c:8,c3d:0,c3e:8,c41:0,c46:8,c49:0,c4a:8,c4e:0,c55:8,c57:0,c62:8,c64:0,c78:13,c7f:0,c81:8,c82:0,cbc:8,cbd:0,ccc:8,cce:0,ce2:8,ce4:0,d00:8,d02:0,d3b:8,d3d:0,d41:8,d45:0,d4d:8,d4e:0,d62:8,d64:0,d81:8,d82:0,dca:8,dcb:0,dd2:8,dd5:0,dd6:8,dd7:0,e31:8,e32:0,e34:8,e3b:0,e3f:5,e40:0,e47:8,e4f:0,eb1:8,eb2:0,eb4:8,ebd:0,ec8:8,ecf:0,f18:8,f1a:0,f35:8,f36:0,f37:8,f38:0,f39:8,f3a:13,f3e:0,f71:8,f7f:0,f80:8,f85:0,f86:8,f88:0,f8d:8,f98:0,f99:8,fbd:0,fc6:8,fc7:0,102d:8,1031:0,1032:8,1038:0,1039:8,103b:0,103d:8,103f:0,1058:8,105a:0,105e:8,1061:0,1071:8,1075:0,1082:8,1083:0,1085:8,1087:0,108d:8,108e:0,109d:8,109e:0,135d:8,1360:0,1390:13,139a:0,1400:13,1401:0,1680:12,1681:0,169b:13,169d:0,1712:8,1715:0,1732:8,1734:0,1752:8,1754:0,1772:8,1774:0,17b4:8,17b6:0,17b7:8,17be:0,17c6:8,17c7:0,17c9:8,17d4:0,17db:5,17dc:0,17dd:8,17de:0,17f0:13,17fa:0,1800:13,180b:8,180e:9,180f:8,1810:0,1885:8,1887:0,18a9:8,18aa:0,1920:8,1923:0,1927:8,1929:0,1932:8,1933:0,1939:8,193c:0,1940:13,1941:0,1944:13,1946:0,19de:13,1a00:0,1a17:8,1a19:0,1a1b:8,1a1c:0,1a56:8,1a57:0,1a58:8,1a5f:0,1a60:8,1a61:0,1a62:8,1a63:0,1a65:8,1a6d:0,1a73:8,1a7d:0,1a7f:8,1a80:0,1ab0:8,1af1:0,1b00:8,1b04:0,1b34:8,1b35:0,1b36:8,1b3a:0,1b6b:8,1b74:0,1b80:8,1b82:0,1ba2:8,1ba6:0,1ba8:8,1baa:0,1bab:8,1bae:0,1be6:8,1be7:0,1be8:8,1bea:0,1bed:8,1bee:0,1bef:8,1bf2:0,1c2c:8,1c34:0,1c36:8,1c38:0,1cd0:8,1cd3:0,1cd4:8,1ce1:0,1ce2:8,1ce9:0,1ced:8,1cee:0,1cf4:8,1cf5:0,1cf8:8,1cfa:0,1dc0:8,1e00:0,1fbd:13,1fbe:0,1fbf:13,1fc2:0,1fcd:13,1fd0:0,1fdd:13,1fe0:0,1fed:13,1ff0:0,1ffd:13,1fff:0,2000:12,200b:9,200e:0,200f:1,2010:13,2028:12,2029:10,202a:14,202b:16,202c:18,202d:15,202e:17,202f:7,2030:5,2035:13,2044:7,2045:13,205f:12,2060:9,2066:19,2067:20,2068:21,2069:22,206a:9,2070:3,2071:0,2074:3,207a:4,207c:13,207f:0,2080:3,208a:4,208c:13,2090:0,20a0:5,20d0:8,20f1:0,2100:13,2102:0,2103:13,2107:0,2108:13,210a:0,2114:13,2115:0,2116:13,2119:0,211e:13,2124:0,2125:13,2126:0,2127:13,2128:0,2129:13,212a:0,212e:5,212f:0,213a:13,213c:0,2140:13,2145:0,214a:13,214e:0,2150:13,2160:0,2189:13,218c:0,2190:13,2212:4,2213:5,2214:13,2336:0,237b:13,2395:0,2396:13,242a:0,2440:13,244b:0,2460:13,2488:3,249c:0,24ea:13,26ac:0,26ad:13,2800:0,2900:13,2b74:0,2b76:13,2c00:0,2ce5:13,2ceb:0,2cef:8,2cf2:0,2cf9:13,2d00:0,2d7f:8,2d80:0,2de0:8,2e00:13,2e5e:0,2e60:13,2e64:0,2e80:13,2e9a:0,2e9b:13,2ef4:0,2f00:13,2fd6:0,2ff0:13,3000:12,3001:13,3005:0,3008:13,3021:0,302a:8,302e:0,3030:13,3031:0,3036:13,3038:0,303d:13,3040:0,3099:8,309b:13,309d:0,30a0:13,30a1:0,30fb:13,30fc:0,31c0:13,31e6:0,31ef:13,31f0:0,321d:13,321f:0,3250:13,3260:0,327c:13,327f:0,32b1:13,32c0:0,32cc:13,32d0:0,3377:13,337b:0,33de:13,33e0:0,33ff:13,3400:0,4dc0:13,4e00:0,a490:13,a4c7:0,a60d:13,a610:0,a66f:8,a673:13,a674:8,a67e:13,a680:0,a69e:8,a6a0:0,a6f0:8,a6f2:0,a700:13,a722:0,a788:13,a789:0,a802:8,a803:0,a806:8,a807:0,a80b:8,a80c:0,a825:8,a827:0,a828:13,a82c:8,a82d:0,a838:5,a83a:0,a874:13,a878:0,a8c4:8,a8c6:0,a8e0:8,a8f2:0,a8ff:8,a900:0,a926:8,a92e:0,a947:8,a952:0,a980:8,a983:0,a9b3:8,a9b4:0,a9b6:8,a9ba:0,a9bc:8,a9be:0,a9e5:8,a9e6:0,aa29:8,aa2f:0,aa31:8,aa33:0,aa35:8,aa37:0,aa43:8,aa44:0,aa4c:8,aa4d:0,aa7c:8,aa7d:0,aab0:8,aab1:0,aab2:8,aab5:0,aab7:8,aab9:0,aabe:8,aac0:0,aac1:8,aac2:0,aaec:8,aaee:0,aaf6:8,aaf7:0,ab6a:13,ab6c:0,abe5:8,abe6:0,abe8:8,abe9:0,abed:8,abee:0,fb1d:1,fb1e:8,fb1f:1,fb29:4,fb2a:1,fb50:2,fbc3:13,fbd3:2,fd3e:13,fd50:2,fd90:13,fd92:2,fdc8:13,fdd0:9,fdf0:2,fdfd:13,fe00:8,fe10:13,fe1a:0,fe20:8,fe30:13,fe50:7,fe51:13,fe52:7,fe53:0,fe54:13,fe55:7,fe56:13,fe5f:5,fe60:13,fe62:4,fe64:13,fe67:0,fe68:13,fe69:5,fe6b:13,fe6c:0,fe70:2,feff:9,ff00:0,ff01:13,ff03:5,ff06:13,ff0b:4,ff0c:7,ff0d:4,ff0e:7,ff10:3,ff1a:7,ff1b:13,ff21:0,ff3b:13,ff41:0,ff5b:13,ff66:0,ffe0:5,ffe2:13,ffe5:5,ffe7:0,ffe8:13,ffef:0,fff0:9,fff9:13,fffe:9,10000:0,10101:13,10102:0,10140:13,1018d:0,10190:13,1019d:0,101a0:13,101a1:0,101fd:8,101fe:0,102e0:8,102e1:3,102fc:0,10376:8,1037b:0,10800:1,1091f:13,10920:1,10a01:8,10a04:1,10a05:8,10a07:1,10a0c:8,10a10:1,10a38:8,10a3b:1,10a3f:8,10a40:1,10ae5:8,10ae7:1,10b39:13,10b40:1,10d00:2,10d24:8,10d28:2,10d30:6,10d3a:2,10d40:6,10d4a:1,10d69:8,10d6e:13,10d6f:1,10e60:6,10e7f:1,10eab:8,10ead:1,10ec0:2,10ecb:8,10ed0:13,10ed9:2,10ef0:8,10f00:1,10f30:2,10f46:8,10f51:2,10f70:1,10f82:8,10f86:1,11000:0,11001:8,11002:0,11038:8,11047:0,11052:13,11066:0,11070:8,11071:0,11073:8,11075:0,1107f:8,11082:0,110b3:8,110b7:0,110b9:8,110bb:0,110c2:8,110c3:0,11100:8,11103:0,11127:8,1112c:0,1112d:8,11135:0,11173:8,11174:0,11180:8,11182:0,111b6:8,111bf:0,111c9:8,111cd:0,111cf:8,111d0:0,1122f:8,11232:0,11234:8,11235:0,11236:8,11238:0,1123e:8,1123f:0,11241:8,11242:0,112df:8,112e0:0,112e3:8,112eb:0,11300:8,11302:0,1133b:8,1133d:0,11340:8,11341:0,11366:8,1136d:0,11370:8,11375:0,113bb:8,113c1:0,113ce:8,113cf:0,113d0:8,113d1:0,113d2:8,113d3:0,113e1:8,113e3:0,11438:8,11440:0,11442:8,11445:0,11446:8,11447:0,1145e:8,1145f:0,114b3:8,114b9:0,114ba:8,114bb:0,114bf:8,114c1:0,114c2:8,114c4:0,115b2:8,115b6:0,115bc:8,115be:0,115bf:8,115c1:0,115dc:8,115de:0,11633:8,1163b:0,1163d:8,1163e:0,1163f:8,11641:0,11660:13,1166d:0,116ab:8,116ac:0,116ad:8,116ae:0,116b0:8,116b6:0,116b7:8,116b8:0,1171d:8,1171e:0,1171f:8,11720:0,11722:8,11726:0,11727:8,1172c:0,1182f:8,11838:0,11839:8,1183b:0,1193b:8,1193d:0,1193e:8,1193f:0,11943:8,11944:0,119d4:8,119d8:0,119da:8,119dc:0,119e0:8,119e1:0,11a01:8,11a07:0,11a09:8,11a0b:0,11a33:8,11a39:0,11a3b:8,11a3f:0,11a47:8,11a48:0,11a51:8,11a57:0,11a59:8,11a5c:0,11a8a:8,11a97:0,11a98:8,11a9a:0,11b60:8,11b61:0,11b62:8,11b65:0,11b66:8,11b67:0,11c30:8,11c37:0,11c38:8,11c3e:0,11c92:8,11ca8:0,11caa:8,11cb1:0,11cb2:8,11cb4:0,11cb5:8,11cb7:0,11d31:8,11d37:0,11d3a:8,11d3b:0,11d3c:8,11d3e:0,11d3f:8,11d46:0,11d47:8,11d48:0,11d90:8,11d92:0,11d95:8,11d96:0,11d97:8,11d98:0,11df0:8,11df1:0,11ef3:8,11ef5:0,11f00:8,11f02:0,11f36:8,11f3b:0,11f40:8,11f41:0,11f42:8,11f43:0,11f5a:8,11f5b:0,11fd5:13,11fdd:5,11fe1:13,11ff2:0,13440:8,13441:0,13447:8,13456:0,1611e:8,1612a:0,1612d:8,16130:0,16af0:8,16af5:0,16b30:8,16b37:0,16f4f:8,16f50:0,16f8f:8,16f93:0,16fe2:13,16fe3:0,16fe4:8,16fe5:0,1bc9d:8,1bc9f:0,1bca0:9,1bca4:0,1cc00:13,1ccd6:0,1ccf0:3,1ccfa:13,1ccfd:0,1cd00:13,1ceb4:0,1ceba:13,1ced1:0,1ced2:13,1ced5:0,1cedd:13,1cefe:0,1cf00:8,1cf2e:0,1cf30:8,1cf47:0,1d127:8,1d129:0,1d167:8,1d16a:0,1d173:9,1d17b:8,1d183:0,1d185:8,1d18c:0,1d1aa:8,1d1ae:0,1d1e9:13,1d1eb:0,1d200:13,1d242:8,1d245:13,1d246:0,1d25b:8,1d25d:0,1d300:13,1d357:0,1d6c1:13,1d6c2:0,1d6db:13,1d6dc:0,1d6fb:13,1d6fc:0,1d715:13,1d716:0,1d735:13,1d736:0,1d74f:13,1d750:0,1d76f:13,1d770:0,1d789:13,1d78a:0,1d7a9:13,1d7aa:0,1d7c3:13,1d7c4:0,1d7ce:3,1d800:0,1da00:8,1da37:0,1da3b:8,1da6d:0,1da75:8,1da76:0,1da84:8,1da85:0,1da9b:8,1daa0:0,1daa1:8,1dab0:0,1db00:13,1db1d:0,1e000:8,1e007:0,1e008:8,1e019:0,1e01b:8,1e022:0,1e023:8,1e025:0,1e026:8,1e02b:0,1e08f:8,1e090:0,1e130:8,1e137:0,1e2ae:8,1e2af:0,1e2ec:8,1e2f0:0,1e2ff:5,1e300:0,1e4ec:8,1e4f0:0,1e5ee:8,1e5f0:0,1e6e3:8,1e6e4:0,1e6e6:8,1e6e7:0,1e6ee:8,1e6f0:0,1e6f5:8,1e6f6:0,1e800:1,1e8d0:8,1e8d7:1,1e944:8,1e94b:1,1ec70:2,1ecc0:1,1ed00:2,1ed50:1,1ee00:2,1eef0:13,1eef2:2,1ef00:1,1f000:13,1f02c:0,1f030:13,1f094:0,1f0a0:13,1f0af:0,1f0b1:13,1f0c0:0,1f0c1:13,1f0d0:0,1f0d1:13,1f0f6:0,1f100:3,1f10b:13,1f110:0,1f12f:13,1f130:0,1f16a:13,1f170:0,1f1ad:13,1f1ae:0,1f260:13,1f266:0,1f300:13,1f6da:0,1f6dc:13,1f6ed:0,1f6f0:13,1f6fd:0,1f700:13,1f7da:0,1f7db:13,1f7dc:0,1f7e0:13,1f7ec:0,1f7f0:13,1f80c:0,1f810:13,1f848:0,1f850:13,1f85a:0,1f860:13,1f888:0,1f890:13,1f8ae:0,1f8b0:13,1f8bc:0,1f8c0:13,1f8c2:0,1f8d0:13,1f8d9:0,1f900:13,1fa58:0,1fa60:13,1fa6e:0,1fa70:13,1fa7d:0,1fa80:13,1fac7:0,1fac8:13,1fac9:0,1facc:13,1fade:0,1fadf:13,1faec:0,1faef:13,1fafb:0,1fb00:13,1fb93:0,1fb94:13,1fbf0:3,1fbfa:13,1fbfb:0,1fffe:9,20000:0,2fffe:9,30000:0,3fffe:9,40000:0,4fffe:9,50000:0,5fffe:9,60000:0,6fffe:9,70000:0,7fffe:9,80000:0,8fffe:9,90000:0,9fffe:9,a0000:0,afffe:9,b0000:0,bfffe:9,c0000:0,cfffe:9,d0000:0,dfffe:9,e0100:8,e01f0:9,e1000:0,efffe:9,f0000:0,ffffe:9,100000:0,10fffe:9';
++// Joining_Type runs (0=U 1=R 2=L 3=D 4=C 5=T).
++export const JOINING_TYPE_RUNS = '0:0,300:5,370:0,483:5,48a:0,591:5,5be:0,5bf:5,5c0:0,5c1:5,5c3:0,5c4:5,5c6:0,5c7:5,5ca:0,610:5,61b:0,620:3,621:0,622:1,626:3,627:1,628:3,629:1,62a:3,62f:1,633:3,640:4,641:3,648:1,649:3,64b:5,660:0,66e:3,670:5,671:1,674:0,675:1,678:3,688:1,69a:3,6c0:1,6c1:3,6c3:1,6cc:3,6cd:1,6ce:3,6cf:1,6d0:3,6d2:1,6d4:0,6d5:1,6d6:5,6dd:0,6df:5,6e5:0,6e7:5,6e9:0,6ea:5,6ee:1,6f0:0,6fa:3,6fd:0,6ff:3,700:0,70f:5,710:1,711:5,712:3,715:1,71a:3,71e:1,71f:3,728:1,729:3,72a:1,72b:3,72c:1,72d:3,72f:1,730:5,74b:0,74d:1,74e:3,759:1,75c:3,76b:1,76d:3,771:1,772:3,773:1,775:3,778:1,77a:3,780:0,7a6:5,7b1:0,7ca:3,7eb:5,7f4:0,7fa:4,7fb:0,7fd:5,7fe:0,816:5,81a:0,81b:5,824:0,825:5,828:0,829:5,82e:0,840:1,841:3,846:1,848:3,849:1,84a:3,854:1,855:3,856:1,859:5,85c:0,860:3,861:0,862:3,866:0,867:1,868:3,869:1,86b:0,870:1,883:4,886:3,887:0,889:3,88e:1,88f:3,890:0,897:5,8a0:3,8aa:1,8ad:0,8ae:1,8af:3,8b1:1,8b3:3,8b9:1,8ba:3,8c9:0,8ca:5,8e2:0,8e3:5,903:0,93a:5,93b:0,93c:5,93d:0,941:5,949:0,94d:5,94e:0,951:5,958:0,962:5,964:0,981:5,982:0,9bc:5,9bd:0,9c1:5,9c5:0,9cd:5,9ce:0,9e2:5,9e4:0,9fe:5,9ff:0,a01:5,a03:0,a3c:5,a3d:0,a41:5,a43:0,a47:5,a49:0,a4b:5,a4e:0,a51:5,a52:0,a70:5,a72:0,a75:5,a76:0,a81:5,a83:0,abc:5,abd:0,ac1:5,ac6:0,ac7:5,ac9:0,acd:5,ace:0,ae2:5,ae4:0,afa:5,b00:0,b01:5,b02:0,b3c:5,b3d:0,b3f:5,b40:0,b41:5,b45:0,b4d:5,b4e:0,b53:5,b57:0,b62:5,b64:0,b82:5,b83:0,bc0:5,bc1:0,bcd:5,bce:0,c00:5,c01:0,c04:5,c05:0,c3c:5,c3d:0,c3e:5,c41:0,c46:5,c49:0,c4a:5,c4e:0,c55:5,c57:0,c62:5,c64:0,c81:5,c82:0,cbc:5,cbd:0,ccc:5,cce:0,ce2:5,ce4:0,d00:5,d02:0,d3b:5,d3d:0,d41:5,d45:0,d4d:5,d4e:0,d62:5,d64:0,d81:5,d82:0,dca:5,dcb:0,dd2:5,dd5:0,dd6:5,dd7:0,e31:5,e32:0,e34:5,e3b:0,e47:5,e4f:0,eb1:5,eb2:0,eb4:5,ebd:0,ec8:5,ecf:0,f18:5,f1a:0,f35:5,f36:0,f37:5,f38:0,f39:5,f3a:0,f71:5,f7f:0,f80:5,f85:0,f86:5,f88:0,f8d:5,f98:0,f99:5,fbd:0,fc6:5,fc7:0,102d:5,1031:0,1032:5,1038:0,1039:5,103b:0,103d:5,103f:0,1058:5,105a:0,105e:5,1061:0,1071:5,1075:0,1082:5,1083:0,1085:5,1087:0,108d:5,108e:0,109d:5,109e:0,135d:5,1360:0,1712:5,1715:0,1732:5,1734:0,1752:5,1754:0,1772:5,1774:0,17b4:5,17b6:0,17b7:5,17be:0,17c6:5,17c7:0,17c9:5,17d4:0,17dd:5,17de:0,1807:3,1808:0,180a:4,180b:5,180e:0,180f:5,1810:0,1820:3,1879:0,1885:5,1887:3,18a9:5,18aa:3,18ab:0,1920:5,1923:0,1927:5,1929:0,1932:5,1933:0,1939:5,193c:0,1a17:5,1a19:0,1a1b:5,1a1c:0,1a56:5,1a57:0,1a58:5,1a5f:0,1a60:5,1a61:0,1a62:5,1a63:0,1a65:5,1a6d:0,1a73:5,1a7d:0,1a7f:5,1a80:0,1ab0:5,1af1:0,1b00:5,1b04:0,1b34:5,1b35:0,1b36:5,1b3a:0,1b6b:5,1b74:0,1b80:5,1b82:0,1ba2:5,1ba6:0,1ba8:5,1baa:0,1bab:5,1bae:0,1be6:5,1be7:0,1be8:5,1bea:0,1bed:5,1bee:0,1bef:5,1bf2:0,1c2c:5,1c34:0,1c36:5,1c38:0,1cd0:5,1cd3:0,1cd4:5,1ce1:0,1ce2:5,1ce9:0,1ced:5,1cee:0,1cf4:5,1cf5:0,1cf8:5,1cfa:0,1dc0:5,1e00:0,200d:4,200e:0,20d0:5,20f1:0,2cef:5,2cf2:0,2d7f:5,2d80:0,2de0:5,2e00:0,302a:5,302e:0,3099:5,309b:0,a66f:5,a673:0,a674:5,a67e:0,a69e:5,a6a0:0,a6f0:5,a6f2:0,a802:5,a803:0,a806:5,a807:0,a80b:5,a80c:0,a825:5,a827:0,a82c:5,a82d:0,a840:3,a872:2,a873:0,a8c4:5,a8c6:0,a8e0:5,a8f2:0,a8ff:5,a900:0,a926:5,a92e:0,a947:5,a952:0,a980:5,a983:0,a9b3:5,a9b4:0,a9b6:5,a9ba:0,a9bc:5,a9be:0,a9e5:5,a9e6:0,aa29:5,aa2f:0,aa31:5,aa33:0,aa35:5,aa37:0,aa43:5,aa44:0,aa4c:5,aa4d:0,aa7c:5,aa7d:0,aab0:5,aab1:0,aab2:5,aab5:0,aab7:5,aab9:0,aabe:5,aac0:0,aac1:5,aac2:0,aaec:5,aaee:0,aaf6:5,aaf7:0,abe5:5,abe6:0,abe8:5,abe9:0,abed:5,abee:0,fb1e:5,fb1f:0,fe00:5,fe10:0,fe20:5,fe30:0,101fd:5,101fe:0,102e0:5,102e1:0,10376:5,1037b:0,10a01:5,10a04:0,10a05:5,10a07:0,10a0c:5,10a10:0,10a38:5,10a3b:0,10a3f:5,10a40:0,10ac0:3,10ac5:1,10ac6:0,10ac7:1,10ac8:0,10ac9:1,10acb:0,10acd:2,10ace:1,10ad3:3,10ad7:2,10ad8:3,10add:1,10ade:3,10ae1:1,10ae2:0,10ae4:1,10ae5:5,10ae7:0,10aeb:3,10aef:1,10af0:0,10b80:3,10b81:1,10b82:3,10b83:1,10b86:3,10b89:1,10b8a:3,10b8c:1,10b8d:3,10b8e:1,10b90:3,10b91:1,10b92:0,10ba9:1,10bad:3,10baf:0,10d00:2,10d01:3,10d22:1,10d23:3,10d24:5,10d28:0,10d69:5,10d6e:0,10eab:5,10ead:0,10ec2:1,10ec3:3,10ec5:0,10ec6:3,10ec8:0,10ecb:5,10ed0:0,10ed9:2,10eef:0,10ef0:5,10f00:0,10f30:3,10f33:1,10f34:3,10f45:0,10f46:5,10f51:3,10f54:1,10f55:0,10f70:3,10f74:1,10f76:3,10f82:5,10f86:0,10fb0:3,10fb1:0,10fb2:3,10fb4:1,10fb7:0,10fb8:3,10fb9:1,10fbb:3,10fbd:1,10fbe:3,10fc0:0,10fc1:3,10fc2:1,10fc4:3,10fc5:0,10fc9:1,10fca:3,10fcb:2,10fcc:0,11001:5,11002:0,11038:5,11047:0,11070:5,11071:0,11073:5,11075:0,1107f:5,11082:0,110b3:5,110b7:0,110b9:5,110bb:0,110c2:5,110c3:0,11100:5,11103:0,11127:5,1112c:0,1112d:5,11135:0,11173:5,11174:0,11180:5,11182:0,111b6:5,111bf:0,111c9:5,111cd:0,111cf:5,111d0:0,1122f:5,11232:0,11234:5,11235:0,11236:5,11238:0,1123e:5,1123f:0,11241:5,11242:0,112df:5,112e0:0,112e3:5,112eb:0,11300:5,11302:0,1133b:5,1133d:0,11340:5,11341:0,11366:5,1136d:0,11370:5,11375:0,113bb:5,113c1:0,113ce:5,113cf:0,113d0:5,113d1:0,113d2:5,113d3:0,113e1:5,113e3:0,11438:5,11440:0,11442:5,11445:0,11446:5,11447:0,1145e:5,1145f:0,114b3:5,114b9:0,114ba:5,114bb:0,114bf:5,114c1:0,114c2:5,114c4:0,115b2:5,115b6:0,115bc:5,115be:0,115bf:5,115c1:0,115dc:5,115de:0,11633:5,1163b:0,1163d:5,1163e:0,1163f:5,11641:0,116ab:5,116ac:0,116ad:5,116ae:0,116b0:5,116b6:0,116b7:5,116b8:0,1171d:5,1171e:0,1171f:5,11720:0,11722:5,11726:0,11727:5,1172c:0,1182f:5,11838:0,11839:5,1183b:0,1193b:5,1193d:0,1193e:5,1193f:0,11943:5,11944:0,119d4:5,119d8:0,119da:5,119dc:0,119e0:5,119e1:0,11a01:5,11a07:0,11a09:5,11a0b:0,11a33:5,11a39:0,11a3b:5,11a3f:0,11a47:5,11a48:0,11a51:5,11a57:0,11a59:5,11a5c:0,11a8a:5,11a97:0,11a98:5,11a9a:0,11b60:5,11b61:0,11b62:5,11b65:0,11b66:5,11b67:0,11c30:5,11c37:0,11c38:5,11c3e:0,11c92:5,11ca8:0,11caa:5,11cb1:0,11cb2:5,11cb4:0,11cb5:5,11cb7:0,11d31:5,11d37:0,11d3a:5,11d3b:0,11d3c:5,11d3e:0,11d3f:5,11d46:0,11d47:5,11d48:0,11d90:5,11d92:0,11d95:5,11d96:0,11d97:5,11d98:0,11df0:5,11df1:0,11ef3:5,11ef5:0,11f00:5,11f02:0,11f36:5,11f3b:0,11f40:5,11f41:0,11f42:5,11f43:0,11f5a:5,11f5b:0,13440:5,13441:0,13447:5,13456:0,1611e:5,1612a:0,1612d:5,16130:0,16af0:5,16af5:0,16b30:5,16b37:0,16f4f:5,16f50:0,16f8f:5,16f93:0,16fe4:5,16fe5:0,1bc9d:5,1bc9f:0,1cf00:5,1cf2e:0,1cf30:5,1cf47:0,1d127:5,1d129:0,1d167:5,1d16a:0,1d17b:5,1d183:0,1d185:5,1d18c:0,1d1aa:5,1d1ae:0,1d242:5,1d245:0,1d25b:5,1d25d:0,1da00:5,1da37:0,1da3b:5,1da6d:0,1da75:5,1da76:0,1da84:5,1da85:0,1da9b:5,1daa0:0,1daa1:5,1dab0:0,1e000:5,1e007:0,1e008:5,1e019:0,1e01b:5,1e022:0,1e023:5,1e025:0,1e026:5,1e02b:0,1e08f:5,1e090:0,1e130:5,1e137:0,1e2ae:5,1e2af:0,1e2ec:5,1e2f0:0,1e4ec:5,1e4f0:0,1e5ee:5,1e5f0:0,1e6e3:5,1e6e4:0,1e6e6:5,1e6e7:0,1e6ee:5,1e6f0:0,1e6f5:5,1e6f6:0,1e8d0:5,1e8d7:0,1e900:3,1e944:5,1e94c:0,e0100:5,e01f0:0';
++// Bracket pairs: "cp:pair:o|c".
++export const BRACKETS = '28:29:o,29:28:c,5b:5d:o,5d:5b:c,7b:7d:o,7d:7b:c,f3a:f3b:o,f3b:f3a:c,f3c:f3d:o,f3d:f3c:c,169b:169c:o,169c:169b:c,2045:2046:o,2046:2045:c,207d:207e:o,207e:207d:c,208d:208e:o,208e:208d:c,2308:2309:o,2309:2308:c,230a:230b:o,230b:230a:c,2329:232a:o,232a:2329:c,2768:2769:o,2769:2768:c,276a:276b:o,276b:276a:c,276c:276d:o,276d:276c:c,276e:276f:o,276f:276e:c,2770:2771:o,2771:2770:c,2772:2773:o,2773:2772:c,2774:2775:o,2775:2774:c,27c5:27c6:o,27c6:27c5:c,27e6:27e7:o,27e7:27e6:c,27e8:27e9:o,27e9:27e8:c,27ea:27eb:o,27eb:27ea:c,27ec:27ed:o,27ed:27ec:c,27ee:27ef:o,27ef:27ee:c,2983:2984:o,2984:2983:c,2985:2986:o,2986:2985:c,2987:2988:o,2988:2987:c,2989:298a:o,298a:2989:c,298b:298c:o,298c:298b:c,298d:2990:o,298e:298f:c,298f:298e:o,2990:298d:c,2991:2992:o,2992:2991:c,2993:2994:o,2994:2993:c,2995:2996:o,2996:2995:c,2997:2998:o,2998:2997:c,29d8:29d9:o,29d9:29d8:c,29da:29db:o,29db:29da:c,29fc:29fd:o,29fd:29fc:c,2e22:2e23:o,2e23:2e22:c,2e24:2e25:o,2e25:2e24:c,2e26:2e27:o,2e27:2e26:c,2e28:2e29:o,2e29:2e28:c,2e55:2e56:o,2e56:2e55:c,2e57:2e58:o,2e58:2e57:c,2e59:2e5a:o,2e5a:2e59:c,2e5b:2e5c:o,2e5c:2e5b:c,2e62:2e63:o,2e63:2e62:c,3008:3009:o,3009:3008:c,300a:300b:o,300b:300a:c,300c:300d:o,300d:300c:c,300e:300f:o,300f:300e:c,3010:3011:o,3011:3010:c,3014:3015:o,3015:3014:c,3016:3017:o,3017:3016:c,3018:3019:o,3019:3018:c,301a:301b:o,301b:301a:c,fe59:fe5a:o,fe5a:fe59:c,fe5b:fe5c:o,fe5c:fe5b:c,fe5d:fe5e:o,fe5e:fe5d:c,ff08:ff09:o,ff09:ff08:c,ff3b:ff3d:o,ff3d:ff3b:c,ff5b:ff5d:o,ff5d:ff5b:c,ff5f:ff60:o,ff60:ff5f:c,ff62:ff63:o,ff63:ff62:c';
++// Bidi_Mirroring_Glyph pairs: "cp:mirror".
++export const MIRRORS = '28:29,29:28,3c:3e,3e:3c,5b:5d,5d:5b,7b:7d,7d:7b,ab:bb,bb:ab,f3a:f3b,f3b:f3a,f3c:f3d,f3d:f3c,169b:169c,169c:169b,2039:203a,203a:2039,2045:2046,2046:2045,207d:207e,207e:207d,208d:208e,208e:208d,2208:220b,2209:220c,220a:220d,220b:2208,220c:2209,220d:220a,2215:29f5,221d:1db10,221f:2bfe,2220:29a3,2221:299b,2222:29a0,2224:2aee,223c:223d,223d:223c,2243:22cd,2245:224c,224c:2245,2252:2253,2253:2252,2254:2255,2255:2254,2264:2265,2265:2264,2266:2267,2267:2266,2268:2269,2269:2268,226a:226b,226b:226a,226e:226f,226f:226e,2270:2271,2271:2270,2272:2273,2273:2272,2274:2275,2275:2274,2276:2277,2277:2276,2278:2279,2279:2278,227a:227b,227b:227a,227c:227d,227d:227c,227e:227f,227f:227e,2280:2281,2281:2280,2282:2283,2283:2282,2284:2285,2285:2284,2286:2287,2287:2286,2288:2289,2289:2288,228a:228b,228b:228a,228f:2290,2290:228f,2291:2292,2292:2291,2298:29b8,22a2:22a3,22a3:22a2,22a6:2ade,22a8:2ae4,22a9:2ae3,22ab:2ae5,22b0:22b1,22b1:22b0,22b2:22b3,22b3:22b2,22b4:22b5,22b5:22b4,22b6:22b7,22b7:22b6,22b8:27dc,22c9:22ca,22ca:22c9,22cb:22cc,22cc:22cb,22cd:2243,22d0:22d1,22d1:22d0,22d6:22d7,22d7:22d6,22d8:22d9,22d9:22d8,22da:22db,22db:22da,22dc:22dd,22dd:22dc,22de:22df,22df:22de,22e0:22e1,22e1:22e0,22e2:22e3,22e3:22e2,22e4:22e5,22e5:22e4,22e6:22e7,22e7:22e6,22e8:22e9,22e9:22e8,22ea:22eb,22eb:22ea,22ec:22ed,22ed:22ec,22f0:22f1,22f1:22f0,22f2:22fa,22f3:22fb,22f4:22fc,22f6:22fd,22f7:22fe,22fa:22f2,22fb:22f3,22fc:22f4,22fd:22f6,22fe:22f7,2308:2309,2309:2308,230a:230b,230b:230a,2329:232a,232a:2329,2768:2769,2769:2768,276a:276b,276b:276a,276c:276d,276d:276c,276e:276f,276f:276e,2770:2771,2771:2770,2772:2773,2773:2772,2774:2775,2775:2774,27c3:27c4,27c4:27c3,27c5:27c6,27c6:27c5,27c8:27c9,27c9:27c8,27cb:27cd,27cd:27cb,27d5:27d6,27d6:27d5,27dc:22b8,27dd:27de,27de:27dd,27e2:27e3,27e3:27e2,27e4:27e5,27e5:27e4,27e6:27e7,27e7:27e6,27e8:27e9,27e9:27e8,27ea:27eb,27eb:27ea,27ec:27ed,27ed:27ec,27ee:27ef,27ef:27ee,2983:2984,2984:2983,2985:2986,2986:2985,2987:2988,2988:2987,2989:298a,298a:2989,298b:298c,298c:298b,298d:2990,298e:298f,298f:298e,2990:298d,2991:2992,2992:2991,2993:2994,2994:2993,2995:2996,2996:2995,2997:2998,2998:2997,299b:2221,29a0:2222,29a3:2220,29a4:29a5,29a5:29a4,29a8:29a9,29a9:29a8,29aa:29ab,29ab:29aa,29ac:29ad,29ad:29ac,29ae:29af,29af:29ae,29b8:2298,29c0:29c1,29c1:29c0,29c4:29c5,29c5:29c4,29cf:29d0,29d0:29cf,29d1:29d2,29d2:29d1,29d4:29d5,29d5:29d4,29d8:29d9,29d9:29d8,29da:29db,29db:29da,29e8:29e9,29e9:29e8,29f5:2215,29f8:29f9,29f9:29f8,29fc:29fd,29fd:29fc,2a2b:2a2c,2a2c:2a2b,2a2d:2a2e,2a2e:2a2d,2a34:2a35,2a35:2a34,2a3c:2a3d,2a3d:2a3c,2a64:2a65,2a65:2a64,2a79:2a7a,2a7a:2a79,2a7b:2a7c,2a7c:2a7b,2a7d:2a7e,2a7e:2a7d,2a7f:2a80,2a80:2a7f,2a81:2a82,2a82:2a81,2a83:2a84,2a84:2a83,2a85:2a86,2a86:2a85,2a87:2a88,2a88:2a87,2a89:2a8a,2a8a:2a89,2a8b:2a8c,2a8c:2a8b,2a8d:2a8e,2a8e:2a8d,2a8f:2a90,2a90:2a8f,2a91:2a92,2a92:2a91,2a93:2a94,2a94:2a93,2a95:2a96,2a96:2a95,2a97:2a98,2a98:2a97,2a99:2a9a,2a9a:2a99,2a9b:2a9c,2a9c:2a9b,2a9d:2a9e,2a9e:2a9d,2a9f:2aa0,2aa0:2a9f,2aa1:2aa2,2aa2:2aa1,2aa6:2aa7,2aa7:2aa6,2aa8:2aa9,2aa9:2aa8,2aaa:2aab,2aab:2aaa,2aac:2aad,2aad:2aac,2aaf:2ab0,2ab0:2aaf,2ab1:2ab2,2ab2:2ab1,2ab3:2ab4,2ab4:2ab3,2ab5:2ab6,2ab6:2ab5,2ab7:2ab8,2ab8:2ab7,2ab9:2aba,2aba:2ab9,2abb:2abc,2abc:2abb,2abd:2abe,2abe:2abd,2abf:2ac0,2ac0:2abf,2ac1:2ac2,2ac2:2ac1,2ac3:2ac4,2ac4:2ac3,2ac5:2ac6,2ac6:2ac5,2ac7:2ac8,2ac8:2ac7,2ac9:2aca,2aca:2ac9,2acb:2acc,2acc:2acb,2acd:2ace,2ace:2acd,2acf:2ad0,2ad0:2acf,2ad1:2ad2,2ad2:2ad1,2ad3:2ad4,2ad4:2ad3,2ad5:2ad6,2ad6:2ad5,2ade:22a6,2ae3:22a9,2ae4:22a8,2ae5:22ab,2aec:2aed,2aed:2aec,2aee:2224,2af7:2af8,2af8:2af7,2af9:2afa,2afa:2af9,2bfe:221f,2e02:2e03,2e03:2e02,2e04:2e05,2e05:2e04,2e09:2e0a,2e0a:2e09,2e0c:2e0d,2e0d:2e0c,2e1c:2e1d,2e1d:2e1c,2e20:2e21,2e21:2e20,2e22:2e23,2e23:2e22,2e24:2e25,2e25:2e24,2e26:2e27,2e27:2e26,2e28:2e29,2e29:2e28,2e55:2e56,2e56:2e55,2e57:2e58,2e58:2e57,2e59:2e5a,2e5a:2e59,2e5b:2e5c,2e5c:2e5b,2e62:2e63,2e63:2e62,3008:3009,3009:3008,300a:300b,300b:300a,300c:300d,300d:300c,300e:300f,300f:300e,3010:3011,3011:3010,3014:3015,3015:3014,3016:3017,3017:3016,3018:3019,3019:3018,301a:301b,301b:301a,fe59:fe5a,fe5a:fe59,fe5b:fe5c,fe5c:fe5b,fe5d:fe5e,fe5e:fe5d,fe64:fe65,fe65:fe64,ff08:ff09,ff09:ff08,ff1c:ff1e,ff1e:ff1c,ff3b:ff3d,ff3d:ff3b,ff5b:ff5d,ff5d:ff5b,ff5f:ff60,ff60:ff5f,ff62:ff63,ff63:ff62,1db10:221d,1db03:1db04,1db04:1db03,1db05:1db06,1db06:1db05,1db08:1db09,1db09:1db08';
+diff --git a/src/browser/renderer/shared/bidi/BidiRowLayout.ts b/src/browser/renderer/shared/bidi/BidiRowLayout.ts
+new file mode 100644
+index 0000000..372781d
+--- /dev/null
++++ b/src/browser/renderer/shared/bidi/BidiRowLayout.ts
+@@ -0,0 +1,466 @@
++/**
++ * Copyright (c) 2026 The xterm.js authors. All rights reserved.
++ * @license MIT
++ *
++ * Computes how a terminal row containing right-to-left text is displayed while keeping
++ * every character inside its own grid cell:
++ *  - The row is split into segments at box drawing characters, '|' and runs of 2+ spaces,
++ *    so tables and column layouts never move.
++ *  - Each segment is reordered with the Unicode Bidirectional Algorithm; the paragraph direction
++ *    comes from the first strong character of the row (or of the table cell).
++ *  - Arabic letters get a per-cell replacement string that forces the correct contextual
++ *    (joined) form, which renderers draw clipped to the cell so letters connect.
++ */
++
++import { IBufferLine } from '../../../../common/buffer/Types';
++import { CellData } from '../../../../common/buffer/CellData';
++import { BC, getBidiClass, getJoiningType, getMirror, JT, reorderVisual, resolveBidiLevels } from './UnicodeBidi';
++
++/** Marker: draw right aligned, clipped to the cell(s). Format: M_RIGHT + span + draw + M_SEP + measure */
++export const M_RIGHT = '\uFDD0';
++/** Marker: draw centered. Format: M_CENTER + span + draw + M_SEP + measure */
++export const M_CENTER = '\uFDD2';
++/** Marker: the cell's glyph is drawn by a neighbouring cell (lam-alef ligature). */
++export const M_EMPTY = '\uFDD3';
++/** Marker: draw left aligned (the tatweel tail on the right connects to the previous letter). */
++export const M_LEFT = '\uFDD4';
++export const M_SEP = '\uFDD1';
++/**
++ * Marker: place the glyph by its INK (not its advance), measured by the renderer with the real font.
++ * Format: M_INK + span + mode + draw + M_SEP + measure. mode: 'l' ink hugs the left edge, 'r' the
++ * right edge, 'c' centered, 'b' between two letters (spare room mostly on the right, INK_BETWEEN_BIAS); upper case additionally allows a moderate horizontal stretch (isolated
++ * lam-alef occupies two cells while the font draws it one cell wide, which left a hole in the word).
++ */
++export const M_INK = '\uFDD5';
++
++const ZWJ = '\u200D';
++const TATWEEL = '\u0640';
++const FILL = TATWEEL + TATWEEL + TATWEEL;
++
++export interface IBidiRowLayout {
++  /** Visual column -> logical column. */
++  v2l: Int32Array;
++  /** Logical column -> visual column. */
++  l2v: Int32Array;
++  /** Optional replacement text per visual column. */
++  text: (string | undefined)[];
++  /** 1 when the visual column is displayed right-to-left. */
++  rtl: Uint8Array;
++}
++
++export interface IShapedCell {
++  draw: string;
++  measure: string;
++  align: 'right' | 'center' | 'left';
++  span: number;
++  /** Position by measured ink (M_INK). */
++  ink?: boolean;
++  /** Ink placement may stretch the glyph horizontally (max INK_MAX_STRETCH). */
++  stretch?: boolean;
++  /** Share of the spare room put on the LEFT of the ink (0.5 = centered). */
++  bias?: number;
++}
++
++/** Side bearing kept between an ink-placed glyph and the cell edge it hugs, in cell widths. */
++export const INK_BEARING = 0.12;
++export const INK_MAX_STRETCH = 1.5;
++/**
++ * Lam-alef between two letters (mode 'B'): share of the spare room on its left, i.e. after it in
++ * reading order. A browser leaves ~2px between lam-alef and the letter after it but ~6px before it
++ * (the isolated alef of al- has wide side bearings), so most of the spare goes to the right side.
++ */
++export const INK_BETWEEN_BIAS = 0.25;
++
++/**
++ * Shared placement math for M_INK cells, so DOM and WebGL put the glyph at exactly the same spot.
++ * inkLeft/inkRight: ink extent relative to the left edge of the text advance (textAlign left).
++ * Returns the x of the text origin (left edge of the advance) inside the box and the horizontal scale.
++ */
++export function placeInk(shaped: IShapedCell, cellW: number, inkLeft: number, inkRight: number): { x: number, scale: number } {
++  const boxW = cellW * shaped.span;
++  const g = Math.max(1, cellW * INK_BEARING);
++  const inkW = Math.max(1, inkRight - inkLeft);
++  let scale = 1;
++  if (shaped.stretch) {
++    // fill the box as far as a moderate stretch allows: the spare room reads as a gap
++    scale = Math.min(INK_MAX_STRETCH, Math.max(1, (boxW - 2 * g) / inkW));
++  }
++  if (inkW * scale > boxW - 2 * g) {
++    scale = Math.max(0.1, (boxW - 2 * g) / inkW);
++  }
++  const w = inkW * scale;
++  const bias = shaped.bias ?? 0.5;
++  // between two letters the browser keeps lam-alef ~1-2px from the letter after it: smaller bearing there
++  const gl = bias < 0.5 ? 1 : g;
++  const target = shaped.align === 'left' ? g : shaped.align === 'right' ? boxW - g - w : gl + (boxW - gl - g - w) * bias;
++  return { x: target - inkLeft * scale, scale };
++}
++
++export function isShapedText(s: string | undefined): boolean {
++  if (!s) {
++    return false;
++  }
++  const c = s.charCodeAt(0);
++  return c === 0xFDD0 || c === 0xFDD2 || c === 0xFDD3 || c === 0xFDD4 || c === 0xFDD5;
++}
++
++export function parseShapedText(s: string): IShapedCell | undefined {
++  const c = s.charCodeAt(0);
++  if (c === 0xFDD3) {
++    return { draw: '', measure: '', align: 'right', span: 1 };
++  }
++  if (c === 0xFDD5) {
++    const m = s.charAt(2);
++    const sep5 = s.indexOf(M_SEP, 3);
++    const lm = m.toLowerCase();
++    return { draw: s.substring(3, sep5), measure: s.substring(sep5 + 1), align: lm === 'l' ? 'left' : lm === 'r' ? 'right' : 'center', span: s.charCodeAt(1) - 0x30, ink: true, stretch: m !== lm, bias: lm === 'b' ? INK_BETWEEN_BIAS : 0.5 };
++  }
++  if (c !== 0xFDD0 && c !== 0xFDD2 && c !== 0xFDD4) {
++    return undefined;
++  }
++  const span = s.charCodeAt(1) - 0x30;
++  const sep = s.indexOf(M_SEP, 2);
++  return { draw: s.substring(2, sep), measure: s.substring(sep + 1), align: c === 0xFDD0 ? 'right' : c === 0xFDD4 ? 'left' : 'center', span };
++}
++
++export function hasRtl(s: string): boolean {
++  for (let i = 0; i < s.length; i++) {
++    const c = s.charCodeAt(i);
++    if (c < 0x590) {
++      continue;
++    }
++    if ((c >= 0x590 && c <= 0x8FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF)) {
++      return true;
++    }
++    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
++      const cp = ((c - 0xD800) << 10) + (s.charCodeAt(i + 1) - 0xDC00) + 0x10000;
++      if ((cp >= 0x10800 && cp <= 0x10FFF) || (cp >= 0x1E800 && cp <= 0x1EFFF)) {
++        return true;
++      }
++      i++;
++    }
++  }
++  return false;
++}
++
++function isBoundaryChar(cp: number): boolean {
++  return (cp >= 0x2500 && cp <= 0x259F) || cp === 0x7C; // box drawing, block elements, '|'
++}
++
++interface IUnit {
++  x: number;       // logical column
++  w: number;       // width in cells
++  chars: string;   // cell content
++  cp: number;      // first code point
++  style: number;   // style signature (for ligature decisions)
++}
++
++/**
++ * Pure layout over plain cell data (used by tests and by getBidiRowLayout).
++ */
++export function computeBidiLayout(chars: string[], widths: ArrayLike<number>, styles?: ArrayLike<number>, cursorX: number = -1): IBidiRowLayout | undefined {
++  const cols = chars.length;
++  let any = false;
++  for (let x = 0; x < cols; x++) {
++    if (chars[x] && hasRtl(chars[x])) {
++      any = true;
++      break;
++    }
++  }
++  if (!any) {
++    return undefined;
++  }
++  const v2l = new Int32Array(cols);
++  const l2v = new Int32Array(cols);
++  const text: (string | undefined)[] = new Array(cols);
++  const rtl = new Uint8Array(cols);
++  for (let x = 0; x < cols; x++) {
++    v2l[x] = x;
++    l2v[x] = x;
++  }
++
++  // Classify columns: boundary (fixed) or content
++  const isSpace = (x: number): boolean => widths[x] !== 0 && (!chars[x] || chars[x] === ' ');
++  const fixed = new Uint8Array(cols);
++  for (let x = 0; x < cols; x++) {
++    if (widths[x] === 0) {
++      continue;
++    }
++    const s = chars[x];
++    if (s && isBoundaryChar(s.codePointAt(0)!)) {
++      fixed[x] = 1;
++    } else if (isSpace(x)) {
++      // runs of 2+ spaces are boundaries
++      if ((x + 1 < cols && isSpace(x + 1)) || (x > 0 && isSpace(x - 1))) {
++        fixed[x] = 1;
++      }
++    }
++  }
++
++  // Cursor placeholder: when the cursor stands in the empty space at the end of the line (the
++  // usual case while typing), treat its cell as a character with the direction of the text right
++  // before it. It then joins that text's run, so the cursor is displayed where the next typed
++  // character will appear (left of the last RTL letter) instead of after the whole visual run.
++  if (cursorX >= 0 && cursorX < cols && isSpace(cursorX)) {
++    let restEmpty = true;
++    for (let c = cursorX + 1; c < cols; c++) {
++      if (!isSpace(c) && widths[c] !== 0) {
++        restEmpty = false;
++        break;
++      }
++    }
++    let strong = -1;
++    if (restEmpty) {
++      for (let j = cursorX - 1; j >= 0; j--) {
++        if (widths[j] === 0) {
++          continue;
++        }
++        if (fixed[j] && !(j === cursorX - 1 && isSpace(j) && !(j > 0 && isSpace(j - 1)))) {
++          break;
++        }
++        if (isSpace(j)) {
++          continue;
++        }
++        const bc = getBidiClass(chars[j].codePointAt(0)!);
++        if (bc === BC.L) {
++          strong = 0;
++          break;
++        }
++        if (bc === BC.R || bc === BC.AL) {
++          strong = 1;
++        }
++        // Only the character right before the cursor (one space allowed) decides. A trailing
++        // neutral such as a closing quote or bracket keeps its normal UBA level, as in a browser
++        // (`echo "سلام"` shows the quote right of the Arabic, with the cursor after it).
++        break;
++      }
++    }
++    if (strong !== -1) {
++      chars = chars.slice();
++      chars[cursorX] = strong ? '\u05D0' : 'a';
++      // the cell is no longer a space: it ends the segment of the text before it
++      fixed[cursorX] = 0;
++      if (cursorX > 0 && isSpace(cursorX - 1) && !(cursorX > 1 && isSpace(cursorX - 2))) {
++        fixed[cursorX - 1] = 0;
++      }
++      for (let c = cursorX + 1; c < cols; c++) {
++        if (isSpace(c)) {
++          fixed[c] = 1;
++        }
++      }
++    }
++  }
++
++  // Paragraph direction. Runs of 2+ spaces only split the row so columns keep their place; they do
++  // not start a new paragraph (an `ls -l` line stays LTR, so "1204 ملف_عربي.txt" is not turned into
++  // "txt.ملف_عربي 1204"). A cell of a box-drawn table (between box drawing characters or '|') is
++  // its own paragraph. Direction = first strong character (as dir=auto), LTR when there is none.
++  const paraDir = new Uint8Array(cols);
++  for (let c0 = 0; c0 < cols;) {
++    let c1 = c0;
++    let dir = -1;
++    while (c1 < cols && !(widths[c1] !== 0 && chars[c1] && isBoundaryChar(chars[c1].codePointAt(0)!))) {
++      if (dir === -1 && widths[c1] !== 0 && chars[c1]) {
++        const bc = getBidiClass(chars[c1].codePointAt(0)!);
++        if (bc === BC.L) {
++          dir = 0;
++        } else if (bc === BC.R || bc === BC.AL) {
++          dir = 1;
++        }
++      }
++      c1++;
++    }
++    for (let c = c0; c < c1; c++) {
++      paraDir[c] = dir === 1 ? 1 : 0;
++    }
++    c0 = c1 + 1;
++  }
++
++  let x = 0;
++  while (x < cols) {
++    if (fixed[x]) {
++      x++;
++      continue;
++    }
++    let e = x;
++    while (e < cols && !fixed[e]) {
++      e++;
++    }
++    // trim single spaces at both ends
++    let s = x;
++    while (s < e && isSpace(s)) {
++      s++;
++    }
++    let t = e;
++    while (t > s && isSpace(t - 1)) {
++      t--;
++    }
++    if (t > s) {
++      layoutSegment(s, t);
++    }
++    x = e;
++  }
++
++  function layoutSegment(start: number, end: number): void {
++    const units: IUnit[] = [];
++    let rtlFound = false;
++    for (let c = start; c < end; c++) {
++      if (widths[c] === 0) {
++        continue;
++      }
++      const ch = chars[c] || ' ';
++      const cp = ch.codePointAt(0)!;
++      if (!rtlFound && hasRtl(ch)) {
++        rtlFound = true;
++      }
++      units.push({ x: c, w: widths[c] === 2 ? 2 : 1, chars: ch, cp, style: styles ? styles[c] : 0 });
++    }
++    if (!rtlFound || units.length === 0) {
++      return;
++    }
++    const cps = units.map(u => u.cp);
++    const { levels } = resolveBidiLevels(cps, paraDir[start] as 0 | 1);
++    const order = reorderVisual(levels);
++    let vx = start;
++    for (const ui of order) {
++      const u = units[ui];
++      for (let k = 0; k < u.w; k++) {
++        v2l[vx + k] = u.x + k;
++        l2v[u.x + k] = vx + k;
++        rtl[vx + k] = levels[ui] & 1;
++      }
++      vx += u.w;
++    }
++    // mirroring
++    for (let i = 0; i < units.length; i++) {
++      if (levels[i] & 1) {
++        const m = getMirror(units[i].cp);
++        if (m !== undefined) {
++          text[l2v[units[i].x]] = String.fromCodePoint(m) + units[i].chars.substring(units[i].cp > 0xFFFF ? 2 : 1);
++        }
++      }
++    }
++    // Arabic joining
++    const jt = units.map(u => getJoiningType(u.cp));
++    const prevJoiner = (i: number): number => {
++      for (let j = i - 1; j >= 0; j--) {
++        if (jt[j] !== JT.T) {
++          return j;
++        }
++      }
++      return -1;
++    };
++    const nextJoiner = (i: number): number => {
++      for (let j = i + 1; j < units.length; j++) {
++        if (jt[j] !== JT.T) {
++          return j;
++        }
++      }
++      return -1;
++    };
++    const canJoinPrev = (t: number): boolean => t === JT.R || t === JT.D || t === JT.C;
++    const canJoinNext = (t: number): boolean => t === JT.L || t === JT.D || t === JT.C;
++    const ligatureDone = new Uint8Array(units.length);
++    for (let i = 0; i < units.length; i++) {
++      const t = jt[i];
++      if (t === JT.U || t === JT.T || t === JT.C || ligatureDone[i]) {
++        continue;
++      }
++      // Only shape cells that are rendered RTL (Arabic script)
++      if (!(levels[i] & 1)) {
++        continue;
++      }
++      const p = prevJoiner(i);
++      const n = nextJoiner(i);
++      const joinPrev = canJoinPrev(t) && p !== -1 && canJoinNext(jt[p]) && (levels[p] & 1) === 1;
++      const joinNext = canJoinNext(t) && n !== -1 && canJoinPrev(jt[n]) && (levels[n] & 1) === 1;
++      const u = units[i];
++      // Lam-alef ligature: lam (U+0644) followed by an alef variant, same style
++      if (u.cp === 0x644 && n === i + 1 && isAlef(units[n].cp) && units[n].style === u.style && u.w === 1 && units[n].w === 1) {
++        const alef = units[n];
++        const lig = (joinPrev ? ZWJ : '') + u.chars + alef.chars;
++        const vAlef = l2v[alef.x];
++        const vLam = l2v[u.x];
++        if (vLam === vAlef + 1) {
++          // Joined: the ligature sits at the left of its two cells and a tatweel tail fills the
++          // rest up to the right edge, where it connects to the previous letter (no gap).
++          if (joinPrev) {
++            text[vAlef] = M_LEFT + '2' + ZWJ + FILL + FILL + u.chars + alef.chars + M_SEP + lig;
++          } else {
++            // Isolated lam-alef: the font draws it one cell wide but it owns two cells. Put the spare
++            // room where it hurts least: towards a word boundary, or split it (with a moderate stretch)
++            // when letters sit on both sides, and let an isolated letter before it lean towards it.
++            const pi = i - 1;
++            const ni = n + 1;
++            const hasPrev = pi >= 0 && isWordLetter(units[pi].cp) && (levels[pi] & 1) === 1 && l2v[units[pi].x] === vLam + 1;
++            const hasNext = ni < units.length && isWordLetter(units[ni].cp) && (levels[ni] & 1) === 1 && l2v[units[ni].x] === vAlef - 1;
++            const mode = hasPrev && hasNext ? 'B' : hasPrev ? 'R' : hasNext ? 'L' : 'C';
++            text[vAlef] = M_INK + '2' + mode + lig + M_SEP + lig;
++            if (hasPrev && hasNext) {
++              const vp = l2v[units[pi].x];
++              const pt = text[vp];
++              if (pt && pt.charCodeAt(0) === 0xFDD2 && pt.charAt(1) === '1') {
++                // isolated letter (e.g. the alef of al-): ink to its left edge, next to the ligature
++                text[vp] = M_INK + '1l' + pt.substring(2);
++              }
++            }
++          }
++          text[vLam] = M_EMPTY;
++          ligatureDone[n] = 1;
++          continue;
++        }
++      }
++      const base = (joinPrev ? ZWJ : '') + u.chars;
++      const draw = base + (joinNext ? FILL : '');
++      const measure = base + (joinNext ? ZWJ : '');
++      const marker = (joinPrev || joinNext) ? M_RIGHT : M_CENTER;
++      text[l2v[u.x]] = marker + '1' + draw + M_SEP + measure;
++    }
++  }
++
++  return { v2l, l2v, text, rtl };
++}
++
++/** Arabic letter that belongs to a word (not a mark, digit or punctuation). */
++function isWordLetter(cp: number): boolean {
++  const t = getJoiningType(cp);
++  if (t === JT.R || t === JT.D || t === JT.L) {
++    return true;
++  }
++  return cp === 0x621;
++}
++
++function isAlef(cp: number): boolean {
++  return cp === 0x627 || cp === 0x622 || cp === 0x623 || cp === 0x625 || cp === 0x671;
++}
++
++const cache = new WeakMap<IBufferLine, { key: string, layout: IBidiRowLayout | undefined }>();
++const workCell = new CellData();
++
++/**
++ * Get (cached) bidi layout for a buffer line, or undefined when the line has no RTL text.
++ */
++export function getBidiRowLayout(line: IBufferLine, cols: number, cursorX: number = -1): IBidiRowLayout | undefined {
++  const str = line.translateToString(false, 0, cols);
++  if (!hasRtl(str)) {
++    return undefined;
++  }
++  const chars: string[] = new Array(cols);
++  const widths = new Uint8Array(cols);
++  const styles = new Uint32Array(cols);
++  let key = cursorX + ';';
++  for (let x = 0; x < cols; x++) {
++    line.loadCell(x, workCell);
++    chars[x] = workCell.getChars();
++    widths[x] = workCell.getWidth();
++    styles[x] = (workCell.fg ^ (workCell.bg * 31)) >>> 0;
++    key += chars[x] + '\u0000' + widths[x] + styles[x].toString(36) + ',';
++  }
++  const hit = cache.get(line);
++  if (hit && hit.key === key) {
++    return hit.layout;
++  }
++  const layout = computeBidiLayout(chars, widths, styles, cursorX);
++  cache.set(line, { key, layout });
++  return layout;
++}
+diff --git a/src/browser/renderer/shared/bidi/UnicodeBidi.ts b/src/browser/renderer/shared/bidi/UnicodeBidi.ts
+new file mode 100644
+index 0000000..9e6f081
+--- /dev/null
++++ b/src/browser/renderer/shared/bidi/UnicodeBidi.ts
+@@ -0,0 +1,622 @@
++/**
++ * Copyright (c) 2026 The xterm.js authors. All rights reserved.
++ * @license MIT
++ *
++ * Implementation of the Unicode Bidirectional Algorithm (UAX #9) used to display
++ * right-to-left text inside the terminal grid. Verified against BidiCharacterTest.txt.
++ */
++
++import { BIDI_CLASS_RUNS, JOINING_TYPE_RUNS, BRACKETS, MIRRORS } from './BidiData';
++
++export const enum BC { L = 0, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS, ON, LRE, LRO, RLE, RLO, PDF, LRI, RLI, FSI, PDI }
++export const enum JT { U = 0, R, L, D, C, T }
++
++function parseRuns(s: string): { starts: Uint32Array, values: Uint8Array } {
++  const parts = s.split(',');
++  const starts = new Uint32Array(parts.length);
++  const values = new Uint8Array(parts.length);
++  for (let i = 0; i < parts.length; i++) {
++    const p = parts[i];
++    const c = p.indexOf(':');
++    starts[i] = parseInt(p.substring(0, c), 16);
++    values[i] = parseInt(p.substring(c + 1), 10);
++  }
++  return { starts, values };
++}
++
++function lookup(t: { starts: Uint32Array, values: Uint8Array }, cp: number): number {
++  let lo = 0;
++  let hi = t.starts.length - 1;
++  while (lo < hi) {
++    const mid = (lo + hi + 1) >> 1;
++    if (t.starts[mid] <= cp) {
++      lo = mid;
++    } else {
++      hi = mid - 1;
++    }
++  }
++  return t.values[lo];
++}
++
++let bidiTable: { starts: Uint32Array, values: Uint8Array } | undefined;
++let joinTable: { starts: Uint32Array, values: Uint8Array } | undefined;
++let bracketPair: Map<number, number> | undefined;
++let bracketType: Map<number, number> | undefined; // 1 = open, 2 = close
++let mirrorMap: Map<number, number> | undefined;
++const asciiBidi = new Uint8Array(128);
++let asciiReady = false;
++
++function initMaps(): void {
++  if (bracketPair) {
++    return;
++  }
++  bracketPair = new Map();
++  bracketType = new Map();
++  for (const e of BRACKETS.split(',')) {
++    const [a, b, t] = e.split(':');
++    bracketPair.set(parseInt(a, 16), parseInt(b, 16));
++    bracketType.set(parseInt(a, 16), t === 'o' ? 1 : 2);
++  }
++  mirrorMap = new Map();
++  for (const e of MIRRORS.split(',')) {
++    const [a, b] = e.split(':');
++    mirrorMap.set(parseInt(a, 16), parseInt(b, 16));
++  }
++}
++
++export function getBidiClass(cp: number): BC {
++  if (cp < 128 && asciiReady) {
++    return asciiBidi[cp];
++  }
++  if (!bidiTable) {
++    bidiTable = parseRuns(BIDI_CLASS_RUNS);
++    for (let i = 0; i < 128; i++) {
++      asciiBidi[i] = lookup(bidiTable, i);
++    }
++    asciiReady = true;
++  }
++  return lookup(bidiTable, cp);
++}
++
++export function getJoiningType(cp: number): JT {
++  if (cp < 0x300) {
++    return JT.U;
++  }
++  if (!joinTable) {
++    joinTable = parseRuns(JOINING_TYPE_RUNS);
++  }
++  return lookup(joinTable, cp);
++}
++
++export function getMirror(cp: number): number | undefined {
++  initMaps();
++  return mirrorMap!.get(cp);
++}
++
++const MAX_DEPTH = 125;
++
++function isIsolateInit(t: number): boolean {
++  return t === BC.LRI || t === BC.RLI || t === BC.FSI;
++}
++function isRemovedByX9(t: number): boolean {
++  return t === BC.RLE || t === BC.LRE || t === BC.RLO || t === BC.LRO || t === BC.PDF || t === BC.BN;
++}
++function isNI(t: number): boolean {
++  return t === BC.B || t === BC.S || t === BC.WS || t === BC.ON || t === BC.LRI || t === BC.RLI || t === BC.FSI || t === BC.PDI;
++}
++
++/** Computes matching PDI positions (BD9). Returns array with index of matching PDI or -1. */
++function computeMatchingPDI(types: Uint8Array, len: number): Int32Array {
++  const match = new Int32Array(len).fill(-1);
++  const stack: number[] = [];
++  for (let i = 0; i < len; i++) {
++    const t = types[i];
++    if (isIsolateInit(t)) {
++      stack.push(i);
++    } else if (t === BC.PDI) {
++      if (stack.length) {
++        match[stack.pop()!] = i;
++      }
++    } else if (t === BC.B) {
++      stack.length = 0;
++    }
++  }
++  return match;
++}
++
++/** P2/P3: first strong type between start and end, skipping isolates. Returns 0, 1 or -1 (none). */
++function firstStrong(types: Uint8Array, start: number, end: number, matchPDI: Int32Array): number {
++  for (let i = start; i < end; i++) {
++    const t = types[i];
++    if (t === BC.L) {
++      return 0;
++    }
++    if (t === BC.R || t === BC.AL) {
++      return 1;
++    }
++    if (isIsolateInit(t)) {
++      const m = matchPDI[i];
++      if (m === -1) {
++        return -1;
++      }
++      i = m;
++    } else if (t === BC.B) {
++      return -1;
++    }
++  }
++  return -1;
++}
++
++export interface IBidiResult {
++  /** Paragraph embedding level. */
++  paraLevel: number;
++  /** Resolved embedding level per input code point. */
++  levels: Uint8Array;
++  /** Whether a code point was removed by rule X9 (has no visual position of its own). */
++  removed: Uint8Array;
++}
++
++/**
++ * Resolve embedding levels for a single paragraph of code points.
++ * @param cps the code points.
++ * @param dir 0 = LTR, 1 = RTL, 2 = auto (P2/P3, default LTR).
++ */
++export function resolveBidiLevels(cps: ArrayLike<number>, dir: 0 | 1 | 2): IBidiResult {
++  initMaps();
++  const len = cps.length;
++  const orig = new Uint8Array(len);
++  for (let i = 0; i < len; i++) {
++    orig[i] = getBidiClass(cps[i]);
++  }
++  const matchPDI = computeMatchingPDI(orig, len);
++  let paraLevel: number;
++  if (dir === 2) {
++    paraLevel = firstStrong(orig, 0, len, matchPDI) === 1 ? 1 : 0;
++  } else {
++    paraLevel = dir;
++  }
++
++  const types = new Uint8Array(orig);
++  const levels = new Uint8Array(len);
++  const removed = new Uint8Array(len);
++
++  // X1 - X8
++  const stLevel: number[] = [paraLevel];
++  const stOverride: number[] = [BC.ON];
++  const stIsolate: boolean[] = [false];
++  let overflowIsolate = 0;
++  let overflowEmbedding = 0;
++  let validIsolate = 0;
++  for (let i = 0; i < len; i++) {
++    const t = orig[i];
++    const top = stLevel.length - 1;
++    switch (t) {
++      case BC.RLE: case BC.LRE: case BC.RLO: case BC.LRO: {
++        const rtl = t === BC.RLE || t === BC.RLO;
++        const newLevel = rtl ? (stLevel[top] + 1) | 1 : (stLevel[top] + 2) & ~1;
++        levels[i] = stLevel[top];
++        removed[i] = 1;
++        if (newLevel <= MAX_DEPTH && overflowIsolate === 0 && overflowEmbedding === 0) {
++          stLevel.push(newLevel);
++          stOverride.push(t === BC.RLO ? BC.R : t === BC.LRO ? BC.L : BC.ON);
++          stIsolate.push(false);
++        } else if (overflowIsolate === 0) {
++          overflowEmbedding++;
++        }
++        break;
++      }
++      case BC.RLI: case BC.LRI: case BC.FSI: {
++        let rtl = t === BC.RLI;
++        if (t === BC.FSI) {
++          const end = matchPDI[i] === -1 ? len : matchPDI[i];
++          rtl = firstStrong(orig, i + 1, end, matchPDI) === 1;
++        }
++        levels[i] = stLevel[top];
++        if (stOverride[top] !== BC.ON) {
++          types[i] = stOverride[top];
++        }
++        const newLevel = rtl ? (stLevel[top] + 1) | 1 : (stLevel[top] + 2) & ~1;
++        if (newLevel <= MAX_DEPTH && overflowIsolate === 0 && overflowEmbedding === 0) {
++          validIsolate++;
++          stLevel.push(newLevel);
++          stOverride.push(BC.ON);
++          stIsolate.push(true);
++        } else {
++          overflowIsolate++;
++        }
++        break;
++      }
++      case BC.PDI: {
++        if (overflowIsolate > 0) {
++          overflowIsolate--;
++        } else if (validIsolate > 0) {
++          overflowEmbedding = 0;
++          while (!stIsolate[stIsolate.length - 1]) {
++            stLevel.pop(); stOverride.pop(); stIsolate.pop();
++          }
++          stLevel.pop(); stOverride.pop(); stIsolate.pop();
++          validIsolate--;
++        }
++        const nt = stLevel.length - 1;
++        levels[i] = stLevel[nt];
++        if (stOverride[nt] !== BC.ON) {
++          types[i] = stOverride[nt];
++        }
++        break;
++      }
++      case BC.PDF: {
++        levels[i] = stLevel[top];
++        removed[i] = 1;
++        if (overflowIsolate > 0) {
++          // nothing
++        } else if (overflowEmbedding > 0) {
++          overflowEmbedding--;
++        } else if (!stIsolate[top] && stLevel.length >= 2) {
++          stLevel.pop(); stOverride.pop(); stIsolate.pop();
++        }
++        break;
++      }
++      case BC.B: {
++        levels[i] = paraLevel;
++        stLevel.length = 1; stOverride.length = 1; stIsolate.length = 1;
++        overflowIsolate = overflowEmbedding = validIsolate = 0;
++        break;
++      }
++      case BC.BN: {
++        levels[i] = stLevel[top];
++        removed[i] = 1;
++        break;
++      }
++      default: {
++        levels[i] = stLevel[top];
++        if (stOverride[top] !== BC.ON) {
++          types[i] = stOverride[top];
++        }
++      }
++    }
++  }
++
++  // Embedding levels as assigned by X1-X8 (used for sos/eos)
++  const embLevels = new Uint8Array(levels);
++
++  // X10: level runs -> isolating run sequences
++  const runStarts: number[] = [];
++  const runEnds: number[] = []; // exclusive, over non-removed chars
++  const runOf = new Int32Array(len).fill(-1);
++  {
++    let cur = -1;
++    let curLevel = -1;
++    let lastIdx = -1;
++    for (let i = 0; i < len; i++) {
++      if (removed[i]) {
++        continue;
++      }
++      if (cur === -1 || levels[i] !== curLevel) {
++        if (cur !== -1) {
++          runEnds.push(lastIdx + 1);
++        }
++        cur = runStarts.length;
++        runStarts.push(i);
++        curLevel = levels[i];
++      }
++      runOf[i] = cur;
++      lastIdx = i;
++    }
++    if (cur !== -1) {
++      runEnds.push(lastIdx + 1);
++    }
++  }
++  const sequences: number[][] = [];
++  const runUsed = new Uint8Array(runStarts.length);
++  for (let r = 0; r < runStarts.length; r++) {
++    if (runUsed[r]) {
++      continue;
++    }
++    // Skip runs starting with a PDI that matches an initiator (they are chained in)
++    const first = runStarts[r];
++    if (orig[first] === BC.PDI && isMatchedPDI(first)) {
++      continue;
++    }
++    const seq: number[] = [];
++    let rr = r;
++    while (true) {
++      runUsed[rr] = 1;
++      let lastNonRemoved = -1;
++      for (let i = runStarts[rr]; i < runEnds[rr]; i++) {
++        if (!removed[i]) {
++          seq.push(i);
++          lastNonRemoved = i;
++        }
++      }
++      if (lastNonRemoved !== -1 && isIsolateInit(orig[lastNonRemoved]) && matchPDI[lastNonRemoved] !== -1) {
++        const m = matchPDI[lastNonRemoved];
++        const nr = runOf[m];
++        if (nr === -1 || runUsed[nr]) {
++          break;
++        }
++        rr = nr;
++      } else {
++        break;
++      }
++    }
++    sequences.push(seq);
++  }
++  function isMatchedPDI(idx: number): boolean {
++    for (let i = idx - 1; i >= 0; i--) {
++      if (isIsolateInit(orig[i]) && matchPDI[i] === idx) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  for (const seq of sequences) {
++    resolveSequence(seq);
++  }
++
++  function resolveSequence(seq: number[]): void {
++    const n = seq.length;
++    if (!n) {
++      return;
++    }
++    const level = embLevels[seq[0]];
++    // sos
++    let prevLevel = paraLevel;
++    for (let i = seq[0] - 1; i >= 0; i--) {
++      if (!removed[i]) {
++        prevLevel = embLevels[i];
++        break;
++      }
++    }
++    const sos = (Math.max(prevLevel, level) & 1) ? BC.R : BC.L;
++    const lastIdx = seq[n - 1];
++    let nextLevel = paraLevel;
++    if (!(isIsolateInit(orig[lastIdx]) )) {
++      for (let i = lastIdx + 1; i < len; i++) {
++        if (!removed[i]) {
++          nextLevel = embLevels[i];
++          break;
++        }
++      }
++    }
++    const eos = (Math.max(nextLevel, embLevels[lastIdx]) & 1) ? BC.R : BC.L;
++
++    const t = new Uint8Array(n);
++    for (let k = 0; k < n; k++) {
++      t[k] = types[seq[k]];
++    }
++    // W1
++    for (let k = 0; k < n; k++) {
++      if (t[k] === BC.NSM) {
++        if (k === 0) {
++          t[k] = sos;
++        } else {
++          const p = t[k - 1];
++          t[k] = (isIsolateInit(p) || p === BC.PDI) ? BC.ON : p;
++        }
++      }
++    }
++    // W2, W3
++    {
++      let lastStrong = sos;
++      for (let k = 0; k < n; k++) {
++        const c = t[k];
++        if (c === BC.L || c === BC.R || c === BC.AL) {
++          lastStrong = c;
++        } else if (c === BC.EN && lastStrong === BC.AL) {
++          t[k] = BC.AN;
++        }
++      }
++      for (let k = 0; k < n; k++) {
++        if (t[k] === BC.AL) {
++          t[k] = BC.R;
++        }
++      }
++    }
++    // W4
++    for (let k = 1; k < n - 1; k++) {
++      if (t[k] === BC.ES && t[k - 1] === BC.EN && t[k + 1] === BC.EN) {
++        t[k] = BC.EN;
++      } else if (t[k] === BC.CS && t[k - 1] === BC.EN && t[k + 1] === BC.EN) {
++        t[k] = BC.EN;
++      } else if (t[k] === BC.CS && t[k - 1] === BC.AN && t[k + 1] === BC.AN) {
++        t[k] = BC.AN;
++      }
++    }
++    // W5
++    for (let k = 0; k < n; k++) {
++      if (t[k] === BC.ET) {
++        let e = k;
++        while (e < n && t[e] === BC.ET) {
++          e++;
++        }
++        if ((k > 0 && t[k - 1] === BC.EN) || (e < n && t[e] === BC.EN)) {
++          for (let j = k; j < e; j++) {
++            t[j] = BC.EN;
++          }
++        }
++        k = e - 1;
++      }
++    }
++    // W6
++    for (let k = 0; k < n; k++) {
++      if (t[k] === BC.ES || t[k] === BC.ET || t[k] === BC.CS) {
++        t[k] = BC.ON;
++      }
++    }
++    // W7
++    {
++      let lastStrong = sos;
++      for (let k = 0; k < n; k++) {
++        const c = t[k];
++        if (c === BC.L || c === BC.R) {
++          lastStrong = c;
++        } else if (c === BC.EN && lastStrong === BC.L) {
++          t[k] = BC.L;
++        }
++      }
++    }
++    // N0: bracket pairs
++    const embDir = (level & 1) ? BC.R : BC.L;
++    {
++      const pairs: [number, number][] = [];
++      const stack: [number, number][] = []; // [closing cp (canonical), position]
++      let ok = true;
++      for (let k = 0; k < n && ok; k++) {
++        if (t[k] !== BC.ON) {
++          continue;
++        }
++        let cp = cps[seq[k]];
++        const bt = bracketType!.get(cp);
++        if (!bt) {
++          continue;
++        }
++        if (cp === 0x2329) { cp = 0x3008; } else if (cp === 0x232A) { cp = 0x3009; }
++        if (bt === 1) {
++          if (stack.length === 63) {
++            ok = false;
++            break;
++          }
++          let close = bracketPair!.get(cps[seq[k]])!;
++          if (close === 0x232A) { close = 0x3009; }
++          stack.push([close, k]);
++        } else {
++          for (let s = stack.length - 1; s >= 0; s--) {
++            if (stack[s][0] === cp) {
++              pairs.push([stack[s][1], k]);
++              stack.length = s;
++              break;
++            }
++          }
++        }
++      }
++      if (!ok) {
++        pairs.length = 0;
++      }
++      pairs.sort((a, b) => a[0] - b[0]);
++      const strongOf = (c: number): number => (c === BC.L ? BC.L : (c === BC.R || c === BC.EN || c === BC.AN) ? BC.R : -1);
++      for (const [o, c] of pairs) {
++        let foundE = false;
++        let foundOpp = false;
++        for (let k = o + 1; k < c; k++) {
++          const s = strongOf(t[k]);
++          if (s === embDir) {
++            foundE = true;
++            break;
++          } else if (s !== -1) {
++            foundOpp = true;
++          }
++        }
++        let newT = -1;
++        if (foundE) {
++          newT = embDir;
++        } else if (foundOpp) {
++          let prev = sos;
++          for (let k = o - 1; k >= 0; k--) {
++            const s = strongOf(t[k]);
++            if (s !== -1) {
++              prev = s;
++              break;
++            }
++          }
++          newT = prev !== embDir ? prev : embDir;
++        }
++        if (newT !== -1) {
++          t[o] = newT;
++          t[c] = newT;
++          for (let k = o + 1; k < n && orig[seq[k]] === BC.NSM; k++) {
++            t[k] = newT;
++          }
++          for (let k = c + 1; k < n && orig[seq[k]] === BC.NSM; k++) {
++            t[k] = newT;
++          }
++        }
++      }
++    }
++    // N1, N2
++    for (let k = 0; k < n; k++) {
++      if (isNI(t[k])) {
++        let e = k;
++        while (e < n && isNI(t[e])) {
++          e++;
++        }
++        const before = k === 0 ? sos : (t[k - 1] === BC.L ? BC.L : BC.R);
++        const after = e === n ? eos : (t[e] === BC.L ? BC.L : BC.R);
++        const v = before === after ? before : embDir;
++        for (let j = k; j < e; j++) {
++          t[j] = v;
++        }
++        k = e - 1;
++      }
++    }
++    // I1, I2
++    for (let k = 0; k < n; k++) {
++      const idx = seq[k];
++      const c = t[k];
++      if ((level & 1) === 0) {
++        if (c === BC.R) {
++          levels[idx] = level + 1;
++        } else if (c === BC.AN || c === BC.EN) {
++          levels[idx] = level + 2;
++        }
++      } else if (c === BC.L || c === BC.EN || c === BC.AN) {
++        levels[idx] = level + 1;
++      }
++    }
++  }
++
++  // L1
++  const wsLike = (t: number): boolean => t === BC.WS || isIsolateInit(t) || t === BC.PDI || isRemovedByX9(t);
++  for (let i = 0; i < len; i++) {
++    if (orig[i] === BC.S || orig[i] === BC.B) {
++      levels[i] = paraLevel;
++      for (let j = i - 1; j >= 0 && wsLike(orig[j]); j--) {
++        levels[j] = paraLevel;
++      }
++    }
++  }
++  for (let j = len - 1; j >= 0 && wsLike(orig[j]); j--) {
++    levels[j] = paraLevel;
++  }
++  // Removed chars: give them the level of the preceding char for display purposes
++  for (let i = 0; i < len; i++) {
++    if (removed[i]) {
++      levels[i] = i > 0 ? levels[i - 1] : paraLevel;
++    }
++  }
++  return { paraLevel, levels, removed };
++}
++
++/**
++ * L2: returns the visual order (indices into the logical array) for the given levels.
++ */
++export function reorderVisual(levels: ArrayLike<number>, start: number = 0, end: number = levels.length): number[] {
++  const order: number[] = [];
++  let maxLevel = 0;
++  let minOdd = 255;
++  for (let i = start; i < end; i++) {
++    order.push(i);
++    const l = levels[i];
++    if (l > maxLevel) {
++      maxLevel = l;
++    }
++    if ((l & 1) && l < minOdd) {
++      minOdd = l;
++    }
++  }
++  for (let lvl = maxLevel; lvl >= minOdd; lvl--) {
++    for (let i = 0; i < order.length; i++) {
++      if (levels[order[i]] >= lvl) {
++        let e = i;
++        while (e < order.length && levels[order[e]] >= lvl) {
++          e++;
++        }
++        for (let a = i, b = e - 1; a < b; a++, b--) {
++          const tmp = order[a]; order[a] = order[b]; order[b] = tmp;
++        }
++        i = e;
++      }
++    }
++  }
++  return order;
++}
+diff --git a/src/browser/services/RenderService.ts b/src/browser/services/RenderService.ts
+index 535b618..808831f 100644
+--- a/src/browser/services/RenderService.ts
++++ b/src/browser/services/RenderService.ts
+@@ -112,7 +112,8 @@ export class RenderService extends Disposable implements IRenderService {
+       'fontWeight',
+       'fontWeightBold',
+       'minimumContrastRatio',
+-      'rescaleOverlappingGlyphs'
++      'rescaleOverlappingGlyphs',
++      'rtlRendering'
+     ], () => {
+       this.clear();
+       this.handleResize(bufferService.cols, bufferService.rows);
+diff --git a/src/browser/services/SelectionService.ts b/src/browser/services/SelectionService.ts
+index 39d8dd7..52202a5 100644
+--- a/src/browser/services/SelectionService.ts
++++ b/src/browser/services/SelectionService.ts
+@@ -17,6 +17,7 @@ import { getRangeLength } from '../../common/buffer/BufferRange';
+ import { CellData } from '../../common/buffer/CellData';
+ import { IBufferService, ICoreService, IMouseStateService, IOptionsService } from '../../common/services/Services';
+ import { Emitter } from '../../common/Event';
++import { getBidiRowLayout } from '../renderer/shared/bidi/BidiRowLayout';
+ 
+ const enum Constants {
+   /**
+@@ -406,6 +407,46 @@ export class SelectionService extends Disposable implements ISelectionService {
+ 
+     // Convert viewport coords to buffer coords
+     coords[1] += this._bufferService.buffer.ydisp;
++    return this._visualToLogicalCoords(event, coords);
++  }
++
++  /**
++   * Rows that contain right-to-left text are displayed in visual order, convert the visual
++   * selection boundary under the mouse to a logical (buffer) boundary.
++   */
++  private _visualToLogicalCoords(event: MouseEvent, coords: [number, number]): [number, number] {
++    if (this._optionsService.rawOptions.rtlRendering === false) {
++      return coords;
++    }
++    const cols = this._bufferService.cols;
++    const line = this._bufferService.buffer.lines.get(coords[1]);
++    if (!line) {
++      return coords;
++    }
++    const buffer = this._bufferService.buffer;
++    const isCursorLine = coords[1] === buffer.ybase + buffer.y && this._coreService.isCursorInitialized && !this._coreService.isCursorHidden;
++    const layout = getBidiRowLayout(line, Math.min(cols, line.length), isCursorLine ? buffer.x : -1);
++    if (!layout) {
++      return coords;
++    }
++    const cellCoords = this._mouseCoordsService.getCoords(event, this._screenElement, cols, this._bufferService.rows, false);
++    if (!cellCoords) {
++      return coords;
++    }
++    const vcol = cellCoords[0] - 1;
++    if (vcol < 0 || vcol >= layout.v2l.length) {
++      return coords;
++    }
++    // coords[0] is the nearest boundary: equal to the cell column when in its left half
++    const leftHalf = coords[0] <= vcol;
++    let l = layout.v2l[vcol];
++    // wide characters: use the first cell
++    if (l > 0 && line.getWidth(l) === 0) {
++      l--;
++    }
++    const w = Math.max(1, line.getWidth(l));
++    const atStart = layout.rtl[vcol] ? !leftHalf : leftHalf;
++    coords[0] = atStart ? l : l + w;
+     return coords;
+   }
+ 
+diff --git a/src/common/services/OptionsService.ts b/src/common/services/OptionsService.ts
+index d14982e..a804db3 100644
+--- a/src/common/services/OptionsService.ts
++++ b/src/common/services/OptionsService.ts
+@@ -49,6 +49,7 @@ export const DEFAULT_OPTIONS: Readonly<Required<ITerminalOptions>> = {
+   theme: {},
+   reflowCursorLine: false,
+   rescaleOverlappingGlyphs: false,
++  rtlRendering: true,
+   rightClickSelectsWord: isMac,
+   windowOptions: {},
+   windowsPty: {},
+diff --git a/src/common/services/Services.ts b/src/common/services/Services.ts
+index 8f0aeee..c76a0e2 100644
+--- a/src/common/services/Services.ts
++++ b/src/common/services/Services.ts
+@@ -231,6 +231,7 @@ export interface ITerminalOptions {
+   mouseEventsRequireAlt?: boolean;
+   reflowCursorLine?: boolean;
+   rescaleOverlappingGlyphs?: boolean;
++  rtlRendering?: boolean;
+   rightClickSelectsWord?: boolean;
+   rows?: number;
+   showCursorImmediately?: boolean;
+diff --git a/typings/xterm-headless.d.ts b/typings/xterm-headless.d.ts
+index 21e884e..6677043 100644
+--- a/typings/xterm-headless.d.ts
++++ b/typings/xterm-headless.d.ts
+@@ -172,6 +172,13 @@ declare module '@xterm/headless' {
+      */
+     rescaleOverlappingGlyphs?: boolean;
+ 
++    /**
++     * Whether to display right-to-left text (Arabic, Hebrew, ...) in visual order with joined
++     * Arabic letters. Cells keep their columns, box drawing characters and column gaps (2+
++     * spaces) are never moved. Default is true.
++     */
++    rtlRendering?: boolean;
++
+     /**
+      * Whether to select the word under the cursor on right click, this is
+      * standard behavior in a lot of macOS applications.
+diff --git a/typings/xterm.d.ts b/typings/xterm.d.ts
+index c66a52e..5219124 100644
+--- a/typings/xterm.d.ts
++++ b/typings/xterm.d.ts
+@@ -248,6 +248,13 @@ declare module '@xterm/xterm' {
+      */
+     rescaleOverlappingGlyphs?: boolean;
+ 
++    /**
++     * Whether to display right-to-left text (Arabic, Hebrew, ...) in visual order with joined
++     * Arabic letters. Cells keep their columns, box drawing characters and column gaps (2+
++     * spaces) are never moved. Default is true.
++     */
++    rtlRendering?: boolean;
++
+     /**
+      * Whether to select the word under the cursor on right click, this is
+      * standard behavior in a lot of macOS applications.
