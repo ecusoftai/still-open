@@ -1,0 +1,485 @@
+diff --git a/packages/core/schema/config.schema.yaml b/packages/core/schema/config.schema.yaml
+index 7334b2f1bf..3632937e0a 100644
+--- a/packages/core/schema/config.schema.yaml
++++ b/packages/core/schema/config.schema.yaml
+@@ -4738,6 +4738,11 @@ $defs:
+         type: boolean
+         default: false
+         x-mermaid: { status: honoured, since: 13.0.0 }
++      displayDependencies:
++        description: Draws dependency arrows between tasks that use `after` references.
++        type: boolean
++        default: false
++        x-mermaid: { status: honoured, since: 13.0.0 }
+       displayMode:
+         description: |
+           Controls the display mode.
+diff --git a/packages/core/src/config/generated/config.type.ts b/packages/core/src/config/generated/config.type.ts
+index 93edd41665..3524cac654 100644
+--- a/packages/core/src/config/generated/config.type.ts
++++ b/packages/core/src/config/generated/config.type.ts
+@@ -938,6 +938,10 @@ tickInterval?: string
+  * 
+  */
+ topAxis?: boolean
++/**
++ * Draws dependency arrows between tasks that use `after` references.
++ */
++displayDependencies?: boolean
+ /**
+  * Controls the display mode.
+  * 
+diff --git a/packages/core/src/config/generated/keys.ts b/packages/core/src/config/generated/keys.ts
+index 41470cb85f..b35decfe1c 100644
+--- a/packages/core/src/config/generated/keys.ts
++++ b/packages/core/src/config/generated/keys.ts
+@@ -8,7 +8,7 @@ const D_FlowchartDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "titleTopMar
+ const D_SwimlaneDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "lineHops": "open", "curve": 0, "ignoreCrossLaneEdges": 0, "optimizeRanksByCrossings": 0, "automaticLaneOrdering": 0 };
+ const D_AgentflowDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "curve": 0, "groupTitlePosition": 0, "titleTopMargin": 0, "diagramPadding": 0, "nodeSpacing": 0, "rankSpacing": 0, "wrappingWidth": 0, "minNodeWidth": 0 };
+ const D_SequenceDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "arrowMarkerAbsolute": 0, "hideUnusedParticipants": 0, "activationWidth": 0, "diagramMarginX": 0, "diagramMarginY": 0, "actorMargin": 0, "width": 0, "height": 0, "boxMargin": 0, "boxTextMargin": 0, "noteMargin": 0, "messageMargin": 0, "messageAlign": 0, "mirrorActors": 0, "forceMenus": 0, "bottomMarginAdj": 0, "rightAngles": 0, "showSequenceNumbers": 0, "actorFontSize": 0, "actorFontFamily": 0, "actorFontWeight": 0, "noteFontSize": 0, "noteFontFamily": 0, "noteFontWeight": 0, "noteAlign": 0, "messageFontSize": 0, "messageFontFamily": 0, "messageFontWeight": 0, "wrap": 0, "wrapPadding": 0, "labelBoxWidth": 0, "labelBoxHeight": 0, "messageFont": "open", "noteFont": "open", "actorFont": "open" };
+-const D_GanttDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "titleTopMargin": 0, "barHeight": 0, "barGap": 0, "topPadding": 0, "rightPadding": 0, "leftPadding": 0, "gridLineStartPadding": 0, "fontSize": 0, "sectionFontSize": 0, "numberSectionStyles": 0, "axisFormat": 0, "tickInterval": 0, "topAxis": 0, "displayMode": 0, "weekday": 0 };
++const D_GanttDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "titleTopMargin": 0, "barHeight": 0, "barGap": 0, "topPadding": 0, "rightPadding": 0, "leftPadding": 0, "gridLineStartPadding": 0, "fontSize": 0, "sectionFontSize": 0, "numberSectionStyles": 0, "axisFormat": 0, "tickInterval": 0, "topAxis": 0, "displayDependencies": 0, "displayMode": 0, "weekday": 0 };
+ const D_JourneyDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "diagramMarginX": 0, "diagramMarginY": 0, "leftMargin": 0, "maxLabelWidth": 0, "width": 0, "height": 0, "boxMargin": 0, "boxTextMargin": 0, "noteMargin": 0, "messageMargin": 0, "messageAlign": 0, "bottomMarginAdj": 0, "rightAngles": 0, "taskFontSize": 0, "taskFontFamily": 0, "taskMargin": 0, "activationWidth": 0, "textPlacement": 0, "actorColours": 0, "sectionFills": "removed", "sectionColours": 0, "titleColor": 0, "titleFontFamily": 0, "titleFontSize": 0 };
+ const D_TimelineDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "diagramMarginX": 0, "diagramMarginY": 0, "leftMargin": 0, "width": 0, "height": 0, "padding": 0, "boxMargin": 0, "boxTextMargin": 0, "noteMargin": 0, "messageMargin": 0, "messageAlign": 0, "bottomMarginAdj": 0, "rightAngles": 0, "taskFontSize": 0, "taskFontFamily": 0, "taskMargin": 0, "activationWidth": 0, "textPlacement": 0, "actorColours": 0, "sectionFills": "removed", "sectionColours": 0, "disableMulticolor": 0 };
+ const D_ClassDiagramConfig: KeyTree = { ...D_BaseDiagramConfig, "curve": 0, "groupTitlePosition": 0, "titleTopMargin": 0, "arrowMarkerAbsolute": 0, "dividerMargin": 0, "padding": 0, "textHeight": 0, "nodeSpacing": 0, "rankSpacing": 0, "diagramPadding": 0, "htmlLabels": "removed", "hideEmptyMembersBox": 0, "hierarchicalNamespaces": 0 };
+diff --git a/packages/diagram-gantt/src/render/paint.ts b/packages/diagram-gantt/src/render/paint.ts
+index 649c355b28..835531c435 100644
+--- a/packages/diagram-gantt/src/render/paint.ts
++++ b/packages/diagram-gantt/src/render/paint.ts
+@@ -115,9 +115,10 @@ export interface Paints {
+   readonly tickText: Paint;
+   readonly today: Paint;
+   readonly title: Paint;
++  readonly dependency: Paint;
+ }
+ 
+-export function paints(theme: Theme, layout: GanttLayout): Paints {
++export function paints(theme: Theme, layout: GanttLayout, hasDependencies = false): Paints {
+   const refs = new Map<string, Paint>();
+   const c = (name: string): Paint => {
+     let ref = refs.get(name);
+@@ -143,5 +144,6 @@ export function paints(theme: Theme, layout: GanttLayout): Paints {
+     tickText: when(ticks, V.text),
+     today: when(layout.today !== undefined, V.today),
+     title: when(layout.title !== undefined, V.title),
++    dependency: when(hasDependencies, V.text),
+   };
+ }
+diff --git a/packages/diagram-gantt/src/render/render.ts b/packages/diagram-gantt/src/render/render.ts
+index c1090751ef..40e686ef99 100644
+--- a/packages/diagram-gantt/src/render/render.ts
++++ b/packages/diagram-gantt/src/render/render.ts
+@@ -10,11 +10,13 @@ import type { RenderContext } from '@mermaid-js/core';
+ import {
+   checkStyle,
+   checkUrl,
++  pathBuilder,
+   rotate,
+   scale,
+   transforms,
+   translate,
+   type Attrs,
++  type PathData,
+   type SafeUrl,
+   type SvgWriter,
+ } from '@mermaid-js/core/svg';
+@@ -28,6 +30,7 @@ import type {
+   PlacedText,
+ } from '../layout/types.ts';
+ import type { GanttModel } from '../model.ts';
++import { lastById, RE_AFTER } from '../ids.ts';
+ import { paints, stateOf, type Paints } from './paint.ts';
+ 
+ /** What the renderer reads from the render context. */
+@@ -43,6 +46,12 @@ interface Scene {
+   readonly layout: GanttLayout;
+   readonly ctx: GanttRenderContext;
+   readonly paint: Paints;
++  readonly dependencies: readonly Dependency[];
++}
++
++interface Dependency {
++  readonly from: GanttBar;
++  readonly to: GanttBar;
+ }
+ 
+ const M = GANTT_METRICS;
+@@ -54,13 +63,31 @@ export function renderGantt(
+   ctx: GanttRenderContext,
+   w: SvgWriter
+ ): void {
+-  const scene: Scene = { w, model, layout, ctx, paint: paints(ctx.theme, layout) };
++  const enabled =
++    (ctx.config.gantt as { displayDependencies?: unknown } | undefined)?.displayDependencies ===
++    true;
++  const dependencies = enabled ? dependenciesOf(model, layout) : [];
++  const scene: Scene = {
++    w,
++    model,
++    layout,
++    ctx,
++    dependencies,
++    paint: paints(ctx.theme, layout, dependencies.length > 0),
++  };
+   openRoot(scene);
+   drawExcludes(scene);
+   drawAxis(scene, layout.bottomAxis);
+   if (layout.topAxis) drawAxis(scene, layout.topAxis);
+   drawBands(scene);
+-  drawTasks(scene);
++  if (dependencies.length === 0) {
++    // Keep the legacy SVG tree byte-for-byte when the opt-in feature is not drawing arrows.
++    drawTasks(scene);
++  } else {
++    drawTaskBars(scene);
++    drawDependencies(scene);
++    drawTaskLabels(scene);
++  }
+   drawSections(scene);
+   drawToday(scene);
+   drawTitle(scene);
+@@ -261,11 +288,109 @@ function drawLabel({ w, layout, paint }: Scene, b: GanttBar, i: number): void {
+   });
+ }
+ 
+-/**
+- * v12 `drawRects`: every bar, then every label; a linked task's bar and label after them in
+- * one `<a href>` (v12 moved them into an `<a>` appended last, under `sandbox` only), with no
+- * `target` (R-SVG-4, R-SEC-4). An unsafe URL draws the task unlinked (`URL_REFUSED`).
+- */
++/** Resolve explicit `after` references and the language's implicit previous-task chain. */
++function dependenciesOf(model: GanttModel, layout: GanttLayout): Dependency[] {
++  const last = lastById(model.tasks);
++  const byTask = new Map(layout.bars.map((bar) => [bar.task, bar]));
++  const out: Dependency[] = [];
++  const seen = new Set<string>();
++  for (const to of layout.bars) {
++    const task = model.tasks[to.task];
++    if (!task) continue;
++    const match = task.start === undefined ? undefined : RE_AFTER.exec(task.start);
++    let sourceIndexes: (number | undefined)[];
++    if (match) {
++      sourceIndexes = match[1]!
++        .trim()
++        .split(/\s+/)
++        .map((id) => last.get(id));
++    } else if (task.start === undefined && task.prevId !== undefined) {
++      sourceIndexes = [last.get(task.prevId)];
++    } else {
++      sourceIndexes = [];
++    }
++    for (const sourceIndex of sourceIndexes) {
++      if (sourceIndex === undefined || sourceIndex === to.task) continue;
++      const from = byTask.get(sourceIndex);
++      if (!from) continue;
++      const key = `${sourceIndex}:${to.task}`;
++      if (seen.has(key)) continue;
++      seen.add(key);
++      out.push({ from, to });
++    }
++  }
++  return out;
++}
++
++/** Thin orthogonal connectors, painted above task bars and beneath task labels. */
++function drawDependencies({ w, dependencies, paint }: Scene): void {
++  if (dependencies.length === 0) return;
++  w.open('g', { class: 'dependencies', fill: 'none', stroke: paint.dependency, opacity: 0.72 });
++  for (const { from, to } of dependencies) {
++    const fromRight = from.x + from.width;
++    const targetX = to.x + Math.min(8, to.width / 2);
++    let d: PathData;
++    let arrow: PathData;
++    if (to.y > from.y) {
++      // Leave the predecessor's lower-right corner and enter near the target's left edge.
++      const fromBottom = from.y + from.height;
++      const toTop = to.y;
++      d = pathBuilder()
++        .moveTo(fromRight, fromBottom)
++        .lineTo(targetX, fromBottom)
++        .lineTo(targetX, toTop)
++        .done();
++      arrow = pathBuilder()
++        .moveTo(targetX - 4, toTop - 6)
++        .lineTo(targetX, toTop)
++        .lineTo(targetX + 4, toTop - 6)
++        .close()
++        .done();
++    } else if (to.y < from.y) {
++      // Mirror the route: leave the upper-right corner and enter the target from its bottom.
++      const fromTop = from.y;
++      const toBottom = to.y + to.height;
++      d = pathBuilder()
++        .moveTo(fromRight, fromTop)
++        .lineTo(targetX, fromTop)
++        .lineTo(targetX, toBottom)
++        .done();
++      arrow = pathBuilder()
++        .moveTo(targetX - 4, toBottom + 6)
++        .lineTo(targetX, toBottom)
++        .lineTo(targetX + 4, toBottom + 6)
++        .close()
++        .done();
++    } else {
++      // Tasks on one row retain a direct, right-facing connector.
++      const y = from.y + from.height / 2;
++      d = pathBuilder().moveTo(fromRight, y).lineTo(to.x, y).done();
++      arrow = pathBuilder()
++        .moveTo(to.x - 6, y - 4)
++        .lineTo(to.x, y)
++        .lineTo(to.x - 6, y + 4)
++        .close()
++        .done();
++    }
++    w.leaf('path', {
++      class: 'dependency',
++      d,
++      stroke: paint.dependency,
++      'stroke-width': 1.25,
++      'stroke-linecap': 'round',
++      'stroke-linejoin': 'round',
++    });
++    w.leaf('path', {
++      class: 'dependency-arrowhead',
++      d: arrow,
++      fill: paint.dependency,
++      stroke: 'none',
++    });
++  }
++  w.close();
++}
++
++/** v12's legacy task layer, unchanged when no dependency connectors are present. */
+ function drawTasks(scene: Scene): void {
+   const { w, layout } = scene;
+   if (layout.bars.length === 0) return;
+@@ -287,6 +412,44 @@ function drawTasks(scene: Scene): void {
+   w.close();
+ }
+ 
++/** Draw every task rectangle before dependencies so no bar can hide a connector. */
++function drawTaskBars(scene: Scene): void {
++  const { w, layout } = scene;
++  if (layout.bars.length === 0) return;
++  const links = linksOf(scene);
++  w.open('g');
++  layout.bars.forEach((b, i) => {
++    const href = links.get(i);
++    if (href === undefined) {
++      drawBar(scene, b, i);
++      return;
++    }
++    w.open('a', { href });
++    drawBar(scene, b, i);
++    w.close();
++  });
++  w.close();
++}
++
++/** Draw labels last so dependency lines never obscure task text; keep linked labels clickable. */
++function drawTaskLabels(scene: Scene): void {
++  const { w, layout } = scene;
++  if (layout.bars.length === 0) return;
++  const links = linksOf(scene);
++  w.open('g');
++  layout.bars.forEach((b, i) => {
++    const href = links.get(i);
++    if (href === undefined) {
++      drawLabel(scene, b, i);
++      return;
++    }
++    w.open('a', { href });
++    drawLabel(scene, b, i);
++    w.close();
++  });
++  w.close();
++}
++
+ /**
+  * v12 `vertLabels`: a section title's lines, 1em apart, each centred on its own line
+  * (`alignment-baseline: central`), the block centred on the section's rows.
+diff --git a/packages/language-service/src/generated/config-schema.gen.ts b/packages/language-service/src/generated/config-schema.gen.ts
+index a94c694001..bab8f013bb 100644
+--- a/packages/language-service/src/generated/config-schema.gen.ts
++++ b/packages/language-service/src/generated/config-schema.gen.ts
+@@ -5754,6 +5754,15 @@ export const configSchema: ConfigSchema = {
+             "since": "13.0.0"
+           }
+         },
++        "displayDependencies": {
++          "description": "Draws dependency arrows between tasks that use `after` references.",
++          "type": "boolean",
++          "default": false,
++          "x-mermaid": {
++            "status": "honoured",
++            "since": "13.0.0"
++          }
++        },
+         "displayMode": {
+           "description": "Controls the display mode.\n",
+           "type": "string",
+diff --git a/packages/mermaid/src/gantt.spec.ts b/packages/mermaid/src/gantt.spec.ts
+index 4c957ceeb1..1839e0f211 100644
+--- a/packages/mermaid/src/gantt.spec.ts
++++ b/packages/mermaid/src/gantt.spec.ts
+@@ -36,6 +36,104 @@ describe('gantt charts through the public API (#385)', () => {
+     assertInert(result.svg);
+   });
+ 
++  it('draws task dependency arrows only when gantt.displayDependencies is enabled', async () => {
++    const plain = await createMermaid().render('g-deps-off', TEXT, { now: NOW });
++    const enabled = await createMermaid().render(
++      'g-deps-on',
++      `%%{init: {"gantt": {"displayDependencies": true}}}%%\n${TEXT}`,
++      { now: NOW }
++    );
++    expect(plain.svg).not.toContain('class="dependency"');
++    expect(count(enabled.svg, /class="dependency"/g)).toBe(2);
++    expect(enabled.svg).toContain('class="dependencies"');
++
++    // Connectors paint above every task bar but below every task label.
++    const dependencyLayer = enabled.svg.indexOf('class="dependencies"');
++    const lastTaskBar = enabled.svg.lastIndexOf('class="task ');
++    const firstTaskLabel = enabled.svg.indexOf('class="taskText');
++    expect(lastTaskBar).toBeLessThan(dependencyLayer);
++    expect(dependencyLayer).toBeLessThan(firstTaskLabel);
++
++    // A lower dependent gets exactly one horizontal and one vertical segment, entering 8px
++    // from its left edge so the connector does not cross the centred task label.
++    expect(enabled.svg).toContain('d="M338,70L346,70L346,74"');
++    expect(enabled.svg).toContain('d="M342,68L346,74L350,68Z"');
++  });
++
++  it('preserves the legacy linked-task SVG when dependencies are disabled', async () => {
++    const linked = [
++      'gantt',
++      '  dateFormat YYYY-MM-DD',
++      '  Linked task : linked, 2024-01-01, 1d',
++      '  click linked href "https://example.com"',
++    ].join('\n');
++    const result = await createMermaid().render('g-linked-legacy', linked, { now: NOW });
++    const anchor = /<a href="https:\/\/example\.com">([\s\S]*?)<\/a>/.exec(result.svg);
++    expect(anchor).not.toBeNull();
++    // Legacy Gantt put the linked rectangle and label under the same single anchor.
++    expect(anchor![1]).toMatch(/^<rect[^>]*data-id="linked"[^]*<text[^>]*data-id="linked"/);
++    expect(count(result.svg, /<a href="https:\/\/example\.com">/g)).toBe(1);
++    // Lock the complete no-dependency SVG, not only the anchor nesting.
++    expect(result.svg).toMatchInlineSnapshot(
++      `"<svg xmlns="http://www.w3.org/2000/svg" id="g-linked-legacy" class="mermaid mermaid-gantt" viewBox="0 0 1200 124" width="100%" role="img" aria-roledescription="gantt" data-mermaid-version="13.0.0" style="max-width:1200px;--_gtb:var(--mermaid-taskBkgColor,var(--_p));--_p:var(--mermaid-primaryColor,#cccccc);--_gto:var(--mermaid-taskBorderColor,var(--_pb));--_pb:var(--mermaid-primaryBorderColor,#6a6fdc);--_gb0:var(--mermaid-sectionBkgColor,color-mix(in srgb,var(--_bg) 50%,var(--_pb)));--_bg:var(--mermaid-background,#ffffff);--_tc:var(--mermaid-titleColor,color(from color(from var(--_cb) srgb-linear clamp(0,((0.2126*r + 0.7152*g + 0.0722*b) - 0.217316)*1e9,1) 0 0 / 1) srgb calc(1 + -0.878431*r) calc(1 + -0.866667*r) calc(1 + -0.74902*r)));--_cb:var(--mermaid-clusterBkg,#f9f9fb);--_ggc:var(--mermaid-gridColor,lightgrey);--_tx:var(--mermaid-textColor,var(--_pt));--_pt:var(--mermaid-primaryTextColor,#1f2240);--_ff:var(--mermaid-fontFamily,Arimo, Arial, &quot;Liberation Sans&quot;, Helvetica, sans-serif);--_fs:var(--mermaid-fontSize,14px)" font-family="var(--_ff)" font-size="var(--_fs)"><g class="grid"><g class="tick" opacity="0.8"><line x1="75" y1="74" x2="75" y2="35" stroke="var(--_ggc)"/><text x="75" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="206" y1="74" x2="206" y2="35" stroke="var(--_ggc)"/><text x="206" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="338" y1="74" x2="338" y2="35" stroke="var(--_ggc)"/><text x="338" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="469" y1="74" x2="469" y2="35" stroke="var(--_ggc)"/><text x="469" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="600" y1="74" x2="600" y2="35" stroke="var(--_ggc)"/><text x="600" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="731" y1="74" x2="731" y2="35" stroke="var(--_ggc)"/><text x="731" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="863" y1="74" x2="863" y2="35" stroke="var(--_ggc)"/><text x="863" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="994" y1="74" x2="994" y2="35" stroke="var(--_ggc)"/><text x="994" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-01</text></g><g class="tick" opacity="0.8"><line x1="1125" y1="74" x2="1125" y2="35" stroke="var(--_ggc)"/><text x="1125" y="87" fill="var(--_tx)" font-size="10" text-anchor="middle">2024-01-02</text></g></g><g><rect class="section section0" x="0" y="48" width="1162.5" height="24" fill="var(--_gb0)" stroke="none" opacity="0.2"/></g><g><a href="https://example.com"><rect class="task task0 clickable" cursor="pointer" data-id="linked" data-ast="t:linked" x="75" y="50" width="1050" height="20" rx="3" ry="3" fill="var(--_gtb)" stroke="var(--_gto)" stroke-width="2"/><text class="clickable taskText taskText0" cursor="pointer" data-id="linked" fill="#003163" font-size="11" x="600" y="63.5" text-anchor="middle" font-weight="bold">Linked task</text></a></g></svg>"`
++    );
++  });
++
++  it.each([
++    { direction: 'below', targetFirst: false },
++    { direction: 'above', targetFirst: true },
++  ])(
++    'routes a dependency to a target task in the row $direction of its predecessor',
++    async ({ direction, targetFirst }) => {
++      const rows = targetFirst
++        ? ['  Target : target, after source, 1d', '  Source : source, 2024-01-01, 1d']
++        : ['  Source : source, 2024-01-01, 1d', '  Target : target, after source, 1d'];
++      const source = ['gantt', '  dateFormat YYYY-MM-DD', ...rows].join('\n');
++      const result = await createMermaid().render(
++        `g-deps-${direction}`,
++        `%%{init: {"gantt": {"displayDependencies": true}}}%%\n${source}`,
++        { now: NOW }
++      );
++      const rectAttr = (id: string, attr: string): number => {
++        const match = new RegExp(`<rect[^>]*data-id="${id}"[^>]* ${attr}="([^"]+)"`).exec(
++          result.svg
++        );
++        expect(match, `${id} rectangle ${attr}`).not.toBeNull();
++        return Number(match![1]);
++      };
++      const sx = rectAttr('source', 'x');
++      const sy = rectAttr('source', 'y');
++      const sw = rectAttr('source', 'width');
++      const sh = rectAttr('source', 'height');
++      const tx = rectAttr('target', 'x');
++      const ty = rectAttr('target', 'y');
++      const tw = rectAttr('target', 'width');
++      const th = rectAttr('target', 'height');
++      const path = /<path class="dependency" d="([^"]+)"/.exec(result.svg)?.[1];
++      const arrow = /<path class="dependency-arrowhead" d="([^"]+)"/.exec(result.svg)?.[1];
++      expect(path).toBeDefined();
++      expect(arrow).toBeDefined();
++      const fromRight = sx + sw;
++      const targetX = tx + Math.min(8, tw / 2);
++      expect(targetX - tx).toBeLessThanOrEqual(8);
++      if (direction === 'below') {
++        expect(ty).toBeGreaterThan(sy);
++        const fromBottom = sy + sh;
++        expect(path).toBe(`M${fromRight},${fromBottom}L${targetX},${fromBottom}L${targetX},${ty}`);
++        expect(arrow).toBe(`M${targetX - 4},${ty - 6}L${targetX},${ty}L${targetX + 4},${ty - 6}Z`);
++      } else {
++        expect(ty).toBeLessThan(sy);
++        const targetBottom = ty + th;
++        expect(path).toBe(`M${fromRight},${sy}L${targetX},${sy}L${targetX},${targetBottom}`);
++        expect(arrow).toBe(
++          `M${targetX - 4},${targetBottom + 6}L${targetX},${targetBottom}L${targetX + 4},${targetBottom + 6}Z`
++        );
++      }
++      // The path has precisely two routed segments, with no lane/extra bend.
++      expect(path?.match(/L/g)).toHaveLength(2);
++    }
++  );
++
+   it('renders synchronously once prepared, the same as render', async () => {
+     const m = createMermaid();
+     await m.prepare(TEXT);
+diff --git a/v13/docs/config-reference.md b/v13/docs/config-reference.md
+index 76bf1893e5..42a545d8db 100644
+--- a/v13/docs/config-reference.md
++++ b/v13/docs/config-reference.md
+@@ -257,6 +257,7 @@ Keys not listed here produce an "unknown key" warning and are dropped from diagr
+ | `gantt.axisFormat` | string | `"%Y-%m-%d"` | honoured (13.0.0) |  | Date/time format of the axis This might need adjustment to match your locale and preferences. |
+ | `gantt.tickInterval` | string |  | honoured (13.0.0) |  | axis ticks Pattern is: ```javascript /^([1-9][0-9]*)(millisecond\|second\|minute\|hour\|day\|week\|month)$/ ``` |
+ | `gantt.topAxis` | boolean | `false` | honoured (13.0.0) |  | When this flag is set, date labels will be added to the top of the chart |
++| `gantt.displayDependencies` | boolean | `false` | honoured (13.0.0) |  | Draws dependency arrows between tasks that use `after` references. |
+ | `gantt.displayMode` | "" \\| "compact" | `""` | honoured (13.0.0) |  | Controls the display mode. |
+ | `gantt.weekday` | "monday" \\| "tuesday" \\| "wednesday" \\| "thursday" \\| "friday" \\| "saturday" \\| "sunday" | `"sunday"` | honoured (13.0.0) | v12 never read this key, only the `weekday` statement (D279). v13 reads it; the statement wins. It sets the day a `week` tick interval starts on. | On which day a week-based interval should start |
+ 
+diff --git a/examples/dependency-house.mmd b/examples/dependency-house.mmd
+new file mode 100644
+index 0000000000..9197565e5b
+--- /dev/null
++++ b/examples/dependency-house.mmd
+@@ -0,0 +1,25 @@
++%%{init: {"gantt": {"displayDependencies": true}}}%%
++gantt
++  title House build schedule — dependencies on
++  dateFormat YYYY-MM-DD
++  axisFormat %b %d
++  section Planning
++    Site survey       :done, survey, 2027-01-04, 2d
++    Permits           :permit, after survey, 4d
++    Finalize plans    :plans, after survey, 5d
++  section Foundation
++    Clear site        :clear, after permit, 2d
++    Excavate          :excavate, after clear, 2d
++    Pour foundation   :foundation, after excavate, 3d
++  section Structure
++    Framing           :frame, after foundation plans, 5d
++    Roof              :roof, after frame, 3d
++    Openings          :openings, after roof, 2d
++  section Systems
++    Rough plumbing    :plumb, after frame, 3d
++    Rough electrical  :electric, after frame, 3d
++    Insulation        :insulate, after plumb electric, 2d
++  section Finish
++    Drywall           :drywall, after insulate openings, 4d
++    Flooring          :floor, after drywall, 3d
++    Final inspection  :milestone, inspect, after floor, 0d
+diff --git a/examples/dependency-target-above.mmd b/examples/dependency-target-above.mmd
+new file mode 100644
+index 0000000000..014426f4f5
+--- /dev/null
++++ b/examples/dependency-target-above.mmd
+@@ -0,0 +1,7 @@
++%%{init: {"gantt": {"displayDependencies": true}}}%%
++gantt
++  title Dependency target above predecessor
++  dateFormat YYYY-MM-DD
++  axisFormat %b %d
++  Target task : target, after source, 2d
++  Predecessor : source, 2027-01-04, 2d

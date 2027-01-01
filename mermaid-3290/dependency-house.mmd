@@ -1,0 +1,25 @@
+%%{init: {"gantt": {"displayDependencies": true}}}%%
+gantt
+  title House build schedule — dependencies on
+  dateFormat YYYY-MM-DD
+  axisFormat %b %d
+  section Planning
+    Site survey       :done, survey, 2027-01-04, 2d
+    Permits           :permit, after survey, 4d
+    Finalize plans    :plans, after survey, 5d
+  section Foundation
+    Clear site        :clear, after permit, 2d
+    Excavate          :excavate, after clear, 2d
+    Pour foundation   :foundation, after excavate, 3d
+  section Structure
+    Framing           :frame, after foundation plans, 5d
+    Roof              :roof, after frame, 3d
+    Openings          :openings, after roof, 2d
+  section Systems
+    Rough plumbing    :plumb, after frame, 3d
+    Rough electrical  :electric, after frame, 3d
+    Insulation        :insulate, after plumb electric, 2d
+  section Finish
+    Drywall           :drywall, after insulate openings, 4d
+    Flooring          :floor, after drywall, 3d
+    Final inspection  :milestone, inspect, after floor, 0d
