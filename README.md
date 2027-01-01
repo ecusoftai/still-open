@@ -6,6 +6,61 @@ Full runs of [Watcher](https://huggingface.co/spaces/ECUSOFTAI/Watcher), an AI a
 
 تجارب Watcher كاملة على مشاكل حقيقية لسه مفتوحة في مشاريع مفتوحة المصدر. كل فولدر فيه مشكلة واحدة: الشات، والأوامر، والحل، والاختبارات، واللي لسه ما اتحلش.
 
+## #2 · Watcher adds dependency arrows to Mermaid Gantt charts (mermaid #3290)
+
+One request in plain Arabic. Watcher read the issue and the source, wrote the arrows, opened the chart in a browser, saw that the arrowheads were missing and fixed them.
+
+**Status:** the patch works in our copy. It is not part of Mermaid.
+
+![Gantt chart with dependency arrows](mermaid-3290/after.png)
+
+| | |
+|---|---|
+| Issue | [mermaid-js/mermaid#3290](https://github.com/mermaid-js/mermaid/issues/3290), open since August 2022 |
+| Video, 3:40 | [YouTube](https://youtu.be/rX9FH5OSZZI) |
+| Model | GPT-6-Luna through a ChatGPT account, thinking High |
+| Work time | about 3 hours in 4 rounds |
+| Model requests | 472 |
+| Input tokens | 39.5M, 89% read from the cache |
+| Output tokens | 133K |
+| Gantt tests | 811 pass |
+
+### Get the code
+
+**[Download dependency-arrows.patch](https://github.com/ecusoftai/still-open/raw/main/mermaid-3290/dependency-arrows.patch)**
+
+```sh
+git clone https://github.com/mermaid-js/mermaid && cd mermaid
+git checkout 8816152
+git apply /path/to/dependency-arrows.patch
+corepack pnpm install --frozen-lockfile
+```
+
+Turn it on for one chart (it is off by default):
+
+```
+%%{init: {"gantt": {"displayDependencies": true}}}%%
+```
+
+### Files in `mermaid-3290`
+
+- `chat.md`: the chat from the first message to the last, in Arabic.
+- `steps.jsonl`: 252 tool calls in order, with round, time, tool, status and input. Browser steps and tool outputs are not included.
+- `dependency-arrows.patch`: the change, against `develop` at `8816152` (Mermaid 13.0.0).
+- `dependency-house.mmd`, `house-before.svg`, `house-after.svg`, `before.png`, `after.png`: the example, a 15-task house build, with the option off and on.
+- `dependency-target-above.mmd`, `dependency-target-above.svg`: a small chart where the later task sits in a row above.
+
+### What went wrong on the way
+
+- The first picture had lines but no arrowheads. Watcher saw it and fixed it.
+- One arrow was hidden behind other tasks. We saw it in the picture and sent it back; the arrows are now drawn over the bars and under the text.
+- We reviewed the code and found two faults: with the option off, a linked task was written differently than before, and an arrow to a task in a row above came from the wrong side. Watcher fixed both and added tests.
+- Its first new arrow shape was worse than the old one. We wrote that to it while it was working; it changed course without stopping.
+- The type check, the linter and a doubled line in two files had to be put right at the end. We sent the list, Watcher fixed it, and the checks are clean.
+- The full test run of the project did not finish on our computer, so only the parts the change touches were tested.
+
+The code was written by an AI agent and checked by running it. It is under the MIT license, like Mermaid. Thanks to the Mermaid team.
+
 ## #1 · Watcher fixes Arabic in the VS Code terminal (xterm.js #701)
 
 One request in plain Arabic. Watcher read the source, wrote the patch and the tests, ran them, set up VSCodium and compared the pictures.
