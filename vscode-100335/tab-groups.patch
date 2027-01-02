@@ -1,0 +1,351 @@
+diff --git a/src/vs/workbench/browser/parts/editor/editorActions.ts b/src/vs/workbench/browser/parts/editor/editorActions.ts
+index 0768be1e..37ed358c 100644
+--- a/src/vs/workbench/browser/parts/editor/editorActions.ts
++++ b/src/vs/workbench/browser/parts/editor/editorActions.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { localize, localize2 } from '../../../../nls.js';
++import './editorTabGroups.js';
+ import { Action } from '../../../../base/common/actions.js';
+ import { IEditorIdentifier, IEditorCommandsContext, CloseDirection, SaveReason, EditorsOrder, EditorInputCapabilities, GroupIdentifier, EditorResourceAccessor } from '../../../common/editor.js';
+ import { EditorInput } from '../../../common/editor/editorInput.js';
+diff --git a/src/vs/workbench/browser/parts/editor/editorGroupView.ts b/src/vs/workbench/browser/parts/editor/editorGroupView.ts
+index 139e622c..bc727961 100644
+--- a/src/vs/workbench/browser/parts/editor/editorGroupView.ts
++++ b/src/vs/workbench/browser/parts/editor/editorGroupView.ts
+@@ -64,6 +64,8 @@ import { DiffEditorInput } from '../../../common/editor/diffEditorInput.js';
+ import { FileSystemProviderCapabilities, IFileService } from '../../../../platform/files/common/files.js';
+ import { getEditorTransferVetoDetail } from './editorTransferVeto.js';
+ import { getEditorTelemetryId } from './editorTelemetry.js';
++import { getEditorTabGroupOpenIndex } from './editorTabGroups.js';
++import { IStorageService } from '../../../../platform/storage/common/storage.js';
+ 
+ export class EditorGroupView extends Themable implements IEditorGroupView {
+ 
+@@ -1289,7 +1291,7 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
+ 			|| (options?.pinned ?? typeof options?.index === 'number' /* unless specified, prefer to pin when opening with index */)
+ 			|| (typeof options?.index === 'number' && this.model.isSticky(options.index))
+ 			|| editor.hasCapability(EditorInputCapabilities.Scratchpad);
+-		const openEditorOptions: IEditorOpenOptions = {
++		let openEditorOptions: IEditorOpenOptions = {
+ 			index: options ? options.index : undefined,
+ 			pinned,
+ 			sticky: options?.sticky || (typeof options?.index === 'number' && this.model.isSticky(options.index)),
+@@ -1299,6 +1301,21 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
+ 			supportSideBySide: internalOptions?.supportSideBySide
+ 		};
+ 
++		if (options?.index === undefined && !this.model.findEditor(editor, openEditorOptions)) {
++			const targetResource = EditorResourceAccessor.getOriginalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY })?.toString();
++			if (targetResource) {
++				const openEditors: { resource: string; index: number }[] = [];
++				for (let index = 0; index < this.count; index++) {
++					const openedEditor = this.model.getEditorByIndex(index);
++					const resource = openedEditor && EditorResourceAccessor.getOriginalUri(openedEditor, { supportSideBySide: SideBySideEditor.PRIMARY })?.toString();
++					if (resource) { openEditors.push({ resource, index }); }
++				}
++				const activeEditor = this.model.activeEditor;
++				const activeResource = activeEditor ? EditorResourceAccessor.getOriginalUri(activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY })?.toString() : undefined;
++				const index = this.instantiationService.invokeFunction(accessor => getEditorTabGroupOpenIndex(accessor.get(IStorageService), targetResource, activeResource, openEditors));
++				if (typeof index === 'number') { openEditorOptions = { ...openEditorOptions, index }; }
++			}
++		}
+ 		if (!openEditorOptions.active && !openEditorOptions.pinned && this.model.activeEditor && !this.model.isPinned(this.model.activeEditor)) {
+ 			// Special case: we are to open an editor inactive and not pinned, but the current active
+ 			// editor is also not pinned, which means it will get replaced with this one. As such,
+diff --git a/src/vs/workbench/browser/parts/editor/editorTabGroups.ts b/src/vs/workbench/browser/parts/editor/editorTabGroups.ts
+new file mode 100644
+index 00000000..a52efa34
+--- /dev/null
++++ b/src/vs/workbench/browser/parts/editor/editorTabGroups.ts
+@@ -0,0 +1,133 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { localize, localize2 } from '../../../../nls.js';
++import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
++import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { EditorResourceAccessor } from '../../../common/editor.js';
++import { SideBySideEditor } from '../../../common/editor.js';
++
++export const EDITOR_TAB_GROUPS_STORAGE_KEY = 'workbench.editor.tabGroups';
++export interface IEditorTabGroup { id: string; name: string; color: string; collapsed: boolean; }
++export interface IEditorTabGroupsState { groups: IEditorTabGroup[]; members: Record<string, string>; }
++export const TAB_GROUP_COLORS = [
++	{ label: localize('tabGroupBlue', "Blue"), value: '#3794ff' },
++	{ label: localize('tabGroupGreen', "Green"), value: '#89d185' },
++	{ label: localize('tabGroupYellow', "Yellow"), value: '#cca700' },
++	{ label: localize('tabGroupOrange', "Orange"), value: '#d18616' },
++	{ label: localize('tabGroupPink', "Pink"), value: '#d670d6' },
++	{ label: localize('tabGroupPurple', "Purple"), value: '#b180d7' },
++	{ label: localize('tabGroupRed', "Red"), value: '#f14c4c' },
++];
++export function readEditorTabGroups(storage: IStorageService): IEditorTabGroupsState {
++	try {
++		const raw = storage.get(EDITOR_TAB_GROUPS_STORAGE_KEY, StorageScope.WORKSPACE);
++		if (raw) {
++			const parsed = JSON.parse(raw) as IEditorTabGroupsState;
++			if (Array.isArray(parsed.groups) && parsed.members && typeof parsed.members === 'object') { return parsed; }
++		}
++	} catch { /* Ignore corrupt or old workspace state and start clean. */ }
++	return { groups: [], members: {} };
++}
++export function getEditorTabGroupOpenIndex(storage: IStorageService, targetResource: string, activeResource: string | undefined, editors: readonly { resource: string; index: number }[]): number | undefined {
++	const state = readEditorTabGroups(storage);
++	const targetGroupId = state.members[targetResource];
++	const targetIndexes = targetGroupId ? editors.filter(({ resource }) => state.members[resource] === targetGroupId).map(({ index }) => index) : [];
++	if (targetIndexes.length) {
++		return Math.max(...targetIndexes) + 1;
++	}
++
++	const activeGroupId = activeResource ? state.members[activeResource] : undefined;
++	if (!activeGroupId) {
++		return undefined;
++	}
++	const activeIndexes = editors.filter(({ resource }) => state.members[resource] === activeGroupId).map(({ index }) => index);
++	return activeIndexes.length ? Math.max(...activeIndexes) + 1 : undefined;
++}
++export function writeEditorTabGroups(storage: IStorageService, state: IEditorTabGroupsState): void {
++	storage.store(EDITOR_TAB_GROUPS_STORAGE_KEY, JSON.stringify(state), StorageScope.WORKSPACE, StorageTarget.USER);
++}
++function editorResource(accessor: ServicesAccessor, args: unknown[]): { resource: string; group: NonNullable<ReturnType<IEditorGroupsService['getGroup']>>; editor: NonNullable<ReturnType<NonNullable<ReturnType<IEditorGroupsService['getGroup']>>['getEditorByIndex']>> } | undefined {
++	const context = args.find((arg): arg is { groupId?: number; editorIndex?: number } => typeof arg === 'object' && arg !== null && 'groupId' in arg && 'editorIndex' in arg);
++	if (typeof context?.groupId !== 'number' || typeof context.editorIndex !== 'number') { return undefined; }
++	const group = accessor.get(IEditorGroupsService).getGroup(context.groupId);
++	const editor = group?.getEditorByIndex(context.editorIndex);
++	const resource = editor && EditorResourceAccessor.getOriginalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY });
++	return group && editor && resource ? { resource: resource.toString(), group, editor } : undefined;
++}
++
++class CreateEditorTabGroupAction extends Action2 {
++	constructor() { super({ id: 'workbench.action.editor.createTabGroup', title: localize2('createEditorTabGroup', "Create Tab Group…"), category: localize2('viewCategory', "View"), menu: { id: MenuId.EditorTitleContext, group: '2_tabGroup', order: 10 } }); }
++		override async run(accessor: ServicesAccessor, ...args: unknown[]): Promise<void> {
++		const target = editorResource(accessor, args); if (!target) { return; }
++		const quickInput = accessor.get(IQuickInputService);
++		const storage = accessor.get(IStorageService);
++		const name = await quickInput.input({ prompt: localize('tabGroupNamePrompt', "Name this tab group"), placeHolder: localize('tabGroupNamePlaceholder', "Group name") });
++		if (!name?.trim()) { return; }
++		const color = await quickInput.pick(TAB_GROUP_COLORS, { placeHolder: localize('tabGroupColorPrompt', "Choose a color for this tab group") });
++		if (!color) { return; }
++		const state = readEditorTabGroups(storage);
++		const id = `tab-group-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
++		state.groups.push({ id, name: name.trim(), color: color.value, collapsed: false }); state.members[target.resource] = id;
++		writeEditorTabGroups(storage, state);
++	}
++}
++class AddEditorToTabGroupAction extends Action2 {
++	constructor() { super({ id: 'workbench.action.editor.addToTabGroup', title: localize2('addEditorToTabGroup', "Add to Tab Group…"), category: localize2('viewCategory', "View"), menu: { id: MenuId.EditorTitleContext, group: '2_tabGroup', order: 20 } }); }
++		override async run(accessor: ServicesAccessor, ...args: unknown[]): Promise<void> {
++		const target = editorResource(accessor, args); if (!target) { return; }
++		const storage = accessor.get(IStorageService); const state = readEditorTabGroups(storage);
++		if (!state.groups.length) { return; }
++		const picked = await accessor.get(IQuickInputService).pick(state.groups.map(group => ({ label: group.name, description: group.color, id: group.id })), { placeHolder: localize('chooseEditorTabGroup', "Choose a tab group") });
++		if (picked) {
++			state.members[target.resource] = picked.id;
++			const otherMemberIndexes: number[] = [];
++			let targetEditorIndex = -1;
++			for (let index = 0; index < target.group.count; index++) {
++				const editor = target.group.getEditorByIndex(index);
++				if (!editor) { continue; }
++				if (editor === target.editor) { targetEditorIndex = index; continue; }
++				const resource = EditorResourceAccessor.getOriginalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY })?.toString();
++				if (resource && state.members[resource] === picked.id) { otherMemberIndexes.push(index); }
++			}
++			writeEditorTabGroups(storage, state);
++			const lastMemberIndex = otherMemberIndexes.length ? Math.max(...otherMemberIndexes) : -1;
++			const targetIndex = otherMemberIndexes.length ? lastMemberIndex + (targetEditorIndex < lastMemberIndex ? 0 : 1) : target.group.count - 1;
++			target.group.moveEditor(target.editor, target.group, { index: targetIndex });
++		}
++	}
++}
++class RemoveEditorFromTabGroupAction extends Action2 {
++	constructor() { super({ id: 'workbench.action.editor.removeFromTabGroup', title: localize2('removeEditorFromTabGroup', "Remove from Tab Group"), category: localize2('viewCategory', "View"), menu: { id: MenuId.EditorTitleContext, group: '2_tabGroup', order: 30 } }); }
++		override async run(accessor: ServicesAccessor, ...args: unknown[]): Promise<void> {
++		const target = editorResource(accessor, args); if (!target) { return; }
++		const storage = accessor.get(IStorageService); const state = readEditorTabGroups(storage);
++		const groupId = state.members[target.resource];
++		if (groupId) {
++			const otherMemberIndexes: number[] = [];
++			let targetEditorIndex = -1;
++			for (let index = 0; index < target.group.count; index++) {
++				const editor = target.group.getEditorByIndex(index);
++				if (!editor) { continue; }
++				if (editor === target.editor) { targetEditorIndex = index; continue; }
++				const resource = EditorResourceAccessor.getOriginalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY })?.toString();
++				if (resource && state.members[resource] === groupId) { otherMemberIndexes.push(index); }
++			}
++			delete state.members[target.resource];
++			writeEditorTabGroups(storage, state);
++			if (otherMemberIndexes.length) {
++				const lastMemberIndex = Math.max(...otherMemberIndexes);
++				const targetIndex = lastMemberIndex + (targetEditorIndex < lastMemberIndex ? 0 : 1);
++				target.group.moveEditor(target.editor, target.group, { index: targetIndex });
++			}
++		}
++	}
++}
++registerAction2(CreateEditorTabGroupAction);
++registerAction2(AddEditorToTabGroupAction);
++registerAction2(RemoveEditorFromTabGroupAction);
+diff --git a/src/vs/workbench/browser/parts/editor/media/editortabscontrol.css b/src/vs/workbench/browser/parts/editor/media/editortabscontrol.css
+index 57ab8ca5..22798b08 100644
+--- a/src/vs/workbench/browser/parts/editor/media/editortabscontrol.css
++++ b/src/vs/workbench/browser/parts/editor/media/editortabscontrol.css
+@@ -45,3 +45,51 @@
+ .monaco-workbench .part.editor > .content .editor-group-container > .title.tabs .monaco-icon-label::after {
+ 	margin-right: 0; /* by default the icon label has a padding right and this isn't wanted when not showing tabs and not showing breadcrumbs */
+ }
++
++
++/* Native workspace-persistent tab groups. Each group label lives in its first
++   tab, so it stays immediately beside the group's contiguous tab run. */
++.tab.editor-tab-group-member {
++	position: relative;
++}
++.tab.editor-tab-group-member::after {
++	content: '';
++	position: absolute;
++	top: 0;
++	left: 0;
++	right: 0;
++	height: 2px;
++	z-index: 11;
++	background: var(--editor-tab-group-color);
++	pointer-events: none;
++}
++.tab.editor-tab-group-first {
++	gap: 0;
++}
++.editor-tab-group {
++	position: relative;
++	z-index: 2;
++	appearance: none;
++	flex: 0 0 auto;
++	align-self: stretch;
++	border: 0;
++	border-right: 1px solid var(--editor-tab-group-color);
++	background: color-mix(in srgb, var(--editor-tab-group-color) 12%, transparent);
++	color: var(--vscode-tab-inactiveForeground);
++	font: inherit;
++	font-weight: 600;
++	white-space: nowrap;
++	max-width: 150px;
++	padding: 0 9px;
++	cursor: pointer;
++}
++.editor-tab-group:hover, .editor-tab-group:focus-visible {
++	background: color-mix(in srgb, var(--editor-tab-group-color) 22%, transparent);
++	color: var(--vscode-tab-activeForeground);
++}
++.tab.editor-tab-group-collapsed .tab-label,
++.tab.editor-tab-group-collapsed .tab-actions,
++.tab.editor-tab-group-collapsed .tab-border-top-container,
++.tab.editor-tab-group-collapsed .tab-border-bottom-container {
++	display: none !important;
++}
+diff --git a/src/vs/workbench/browser/parts/editor/multiEditorTabsControl.ts b/src/vs/workbench/browser/parts/editor/multiEditorTabsControl.ts
+index f302255e..94f70f67 100644
+--- a/src/vs/workbench/browser/parts/editor/multiEditorTabsControl.ts
++++ b/src/vs/workbench/browser/parts/editor/multiEditorTabsControl.ts
+@@ -63,6 +63,8 @@ import { IHostService } from '../../../services/host/browser/host.js';
+ import { BugIndicatingError } from '../../../../base/common/errors.js';
+ import { applyDragImage } from '../../../../base/browser/ui/dnd/dnd.js';
+ import { getEditorsTransferVeto, getGroupTransferVeto } from './editorTransferVeto.js';
++import { EDITOR_TAB_GROUPS_STORAGE_KEY, readEditorTabGroups, writeEditorTabGroups } from './editorTabGroups.js';
++import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+ 
+ interface IEditorInputLabel {
+ 	readonly editor: EditorInput;
+@@ -187,6 +189,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
+ 		@IHostService hostService: IHostService,
+ 		@IMenuService menuService: IMenuService,
+ 		@IModelService modelService: IModelService,
++		@IStorageService private readonly storageService: IStorageService,
+ 	) {
+ 		super(parent, editorPartsView, groupsView, groupView, tabsModel, menuIds, breadcrumbsInHeader, useModernUITabs, contextMenuService, instantiationService, contextKeyService, keybindingService, notificationService, quickInputService, themeService, editorResolverService, hostService, menuService, modelService);
+ 
+@@ -195,6 +198,8 @@ export class MultiEditorTabsControl extends EditorTabsControl {
+ 		// remote OS.
+ 		(async () => this.path = await this.pathService.path)();
+ 
++		this._register(this.storageService.onDidChangeValue(StorageScope.WORKSPACE, EDITOR_TAB_GROUPS_STORAGE_KEY, this._store)(() => { this.renderEditorTabGroups(); this.layout(this.dimensions); }));
++
+ 		// React to decorations changing for our resource labels
+ 		this._register(this.tabResourceLabels.onDidChangeDecorations(() => this.doHandleDecorationsChange()));
+ 
+@@ -318,10 +323,61 @@ export class MultiEditorTabsControl extends EditorTabsControl {
+ 
+ 		// Set tabs control visibility
+ 		this.updateTabsControlVisibility();
++		this.renderEditorTabGroups();
+ 
+ 		return this.tabsAndActionsContainer;
+ 	}
+ 
++	private renderEditorTabGroups(): void {
++		const tabsContainer = this.tabsContainer;
++		if (!tabsContainer) { return; }
++		const state = readEditorTabGroups(this.storageService);
++		this.forEachTab((editor, _index, tab) => {
++			const resource = EditorResourceAccessor.getOriginalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY })?.toString();
++			const group = resource ? state.groups.find(candidate => candidate.id === state.members[resource]) : undefined;
++			let groupLabel = tab.querySelector<HTMLButtonElement>(':scope > .editor-tab-group');
++			if (!group) {
++				groupLabel?.remove();
++				tab.classList.remove('editor-tab-group-member', 'editor-tab-group-first', 'editor-tab-group-collapsed');
++				tab.style.removeProperty('--editor-tab-group-color');
++				tab.style.display = '';
++				return;
++			}
++			const firstMember = this.tabsModel.getEditors(EditorsOrder.SEQUENTIAL).find(candidate => {
++				const candidateResource = EditorResourceAccessor.getOriginalUri(candidate, { supportSideBySide: SideBySideEditor.PRIMARY })?.toString();
++				return candidateResource && state.members[candidateResource] === group.id;
++			});
++			const isFirstMember = firstMember === editor;
++			tab.classList.toggle('editor-tab-group-member', true);
++			tab.classList.toggle('editor-tab-group-first', isFirstMember);
++			tab.classList.toggle('editor-tab-group-collapsed', group.collapsed && isFirstMember && !this.tabsModel.isActive(editor));
++			tab.style.setProperty('--editor-tab-group-color', group.color);
++			tab.style.display = group.collapsed && !isFirstMember && !this.tabsModel.isActive(editor) ? 'none' : '';
++			if (!isFirstMember) {
++				groupLabel?.remove();
++				return;
++			}
++			if (!groupLabel) {
++				groupLabel = $('button.editor-tab-group');
++				groupLabel.type = 'button';
++				groupLabel.addEventListener('mousedown', event => event.stopPropagation());
++				groupLabel.addEventListener('click', event => {
++					event.stopPropagation();
++					const next = readEditorTabGroups(this.storageService);
++					const groupId = (event.currentTarget as HTMLButtonElement).dataset.editorTabGroupId;
++					const current = next.groups.find(candidate => candidate.id === groupId);
++					if (current) { current.collapsed = !current.collapsed; writeEditorTabGroups(this.storageService, next); }
++				});
++				tab.insertBefore(groupLabel, tab.firstChild);
++			}
++			groupLabel.dataset.editorTabGroupId = group.id;
++			groupLabel.title = localize('toggleEditorTabGroup', "Toggle {0} tab group", group.name);
++			groupLabel.setAttribute('aria-expanded', String(!group.collapsed));
++			groupLabel.style.setProperty('--editor-tab-group-color', group.color);
++			groupLabel.textContent = `${group.collapsed ? '▸' : '▾'} ${group.name}`;
++		});
++	}
++
+ 	private get tabCount(): number {
+ 		const tabsContainer = assertReturnsDefined(this.tabsContainer);
+ 		return this.addTabContainer ? tabsContainer.children.length - 1 : tabsContainer.children.length;
+@@ -2104,6 +2160,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
+ 	}
+ 
+ 	private doLayout(dimensions: IEditorTitleControlDimensions, options?: IMultiEditorTabsControlLayoutOptions): void {
++		this.renderEditorTabGroups();
+ 
+ 		// Layout editor actions first since the tabs depend on their width
+ 		this.layoutEditorActionsToolbar(dimensions.container.width);
