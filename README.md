@@ -6,11 +6,68 @@ Full runs of [Watcher](https://huggingface.co/spaces/ECUSOFTAI/Watcher), an AI a
 
 تجارب Watcher كاملة على مشاكل حقيقية لسه مفتوحة في مشاريع مفتوحة المصدر. كل فولدر فيه مشكلة واحدة: الشات، والأوامر، والحل، والاختبارات، واللي لسه ما اتحلش.
 
+## #3 · Watcher adds tab groups to VS Code (vscode #100335)
+
+One request in plain Arabic. Watcher wrote tab groups inside the VS Code tab bar, built it, and tried it with mouse and keyboard on a second computer linked to it. After a reload it noticed by itself that a file opened away from its group, and fixed that.
+
+**Status:** the patch works in our copy. It is not part of VS Code.
+
+![Tab groups with names and colours](vscode-100335/after.png)
+
+| | |
+|---|---|
+| Issue | [microsoft/vscode#100335](https://github.com/microsoft/vscode/issues/100335), open since June 2020, 860 👍 |
+| Video, 4:51 | [YouTube](https://youtu.be/gvk5Z6eiMV0) |
+| Model | GPT-6-Luna through a ChatGPT account, thinking High |
+| Work time | about 4 hours in 4 rounds, on two computers, in one chat |
+| Steps | 657 |
+| Input tokens | 61.7M, 93% read from the cache |
+| Output tokens | 180K |
+
+### Get the code
+
+**[Download tab-groups.patch](https://github.com/ecusoftai/still-open/raw/main/vscode-100335/tab-groups.patch)**
+
+```sh
+git clone https://github.com/microsoft/vscode && cd vscode
+git checkout 3d82c900
+git apply /path/to/tab-groups.patch
+```
+
+Then build VS Code as its own guide says, open a folder, and right-click a tab: **Create Tab Group**.
+
+### Files in `vscode-100335`
+
+- `chat.md`: the chat from the first message to the last, in Arabic.
+- `steps.jsonl`: 380 tool calls in order, with round, time, tool, status and input. Small steps such as reading a file are not all included, and tool outputs are not.
+- `tab-groups.patch`: the change, 249 added lines in 5 files, against `3d82c900` (VS Code 1.152.0).
+- `before.png`, `after.png`, `folded.png`: the tab bar without groups, with two groups, and with both folded.
+
+### What went wrong on the way
+
+- The first computer ran out of memory: building VS Code and running Watcher together was too much for it. Watcher was closed for 8 minutes and went on from the same place.
+- We linked a second computer, and the same chat went on there.
+- The menu was there but nothing happened. Watcher found that the command read its inputs in the wrong order.
+- The group was still not created: a service was asked for after an `await`. We found this in the code and wrote it to Watcher.
+- The name was hidden under another layer, the colour line was missing, and a moved tab could pass the next group by one place. We sent these notes while it worked.
+- After a reload, a file of the group opened at the end of the row. Watcher noticed it in its own test. Its first fix reached too far, we said so, and it narrowed it.
+- The internet was gone for 7 minutes near the end. It went on by itself.
+
+### What is not solved
+
+It was tried in the web build in Chrome, not in the desktop app, and has no automated tests. The TypeScript check shows the same 19 errors with and without the patch; they come from missing Electron types on our computer, not from this change. It first found six type errors in the agent's code, and we fixed those by hand. Renaming a group, dragging a whole group, sticky and preview tabs are not done or not tested.
+
+### Credit
+
+[mostafa](https://github.com/microsoft/vscode/pull/315366), NebraskaCoder (`feature/tab-bands`) and [AlexJSully](https://github.com/microsoft/vscode/pull/341874) worked on this before us. We read their work; no code is taken from it. Thanks to them and to the VS Code team.
+
+The code was written by an AI agent, reviewed by us and checked by running it. It is under the MIT license, like VS Code.
+
 ## #2 · Watcher adds dependency arrows to Mermaid Gantt charts (mermaid #3290)
 
 One request in plain Arabic. Watcher read the issue and the source, wrote the arrows, opened the chart in a browser, saw that the arrowheads were missing and fixed them.
 
-**Status:** the patch works in our copy. It is not part of Mermaid.
+**Status:** the patch works in our copy and was [offered to the Mermaid team](https://github.com/mermaid-js/mermaid/issues/3290#issuecomment-8284149284) on January 1, 2027; we are waiting for their answer. It is not part of Mermaid.
 
 ![Gantt chart with dependency arrows](mermaid-3290/after.png)
 
