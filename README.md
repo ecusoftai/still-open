@@ -10,7 +10,7 @@ Full runs of [Watcher](https://huggingface.co/spaces/ECUSOFTAI/Watcher), an AI a
 
 One request in plain Arabic. Watcher wrote tab groups inside the VS Code tab bar, built it, and tried it with mouse and keyboard on a second computer linked to it. After a reload it noticed by itself that a file opened away from its group, and fixed that.
 
-**Status:** the patch works in our copy. It is not part of VS Code.
+**Status:** the patch works in our copy and was [offered to the VS Code team](https://github.com/microsoft/vscode/issues/100335#issuecomment-8309305311); we are waiting for their answer. It is not part of VS Code.
 
 ![Tab groups with names and colours](vscode-100335/after.png)
 
